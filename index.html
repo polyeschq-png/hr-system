@@ -4551,11 +4551,16 @@ function getPrevTotalPayAuto(emp,curTotal){
       if(beforeTotal!==null&&Math.abs(beforeTotal-curTotal)<=1)continue;// 단월 노이즈 → 무시(lastSameMonth 유지)
       // 진짜 변동 — 메모에서 정확한 날짜 찾기 (변동액=curTotal-pastTotal 로 메모 항목 매칭)
       var exactDate=refineChangeDateFromNote(emp,lastSameMonth,curTotal-pastTotal);
+      // 메모로 날짜를 못 찾으면 "○월 (추정)" 대신 그 달 급여기간 시작일(11일)을 변동급여일로 표시
+      //   (급여 특이사항 인상의 "YY.MM.11부" 와 같은 규칙. exactDate는 그대로 false → 메모 기반 값이 있으면 여전히 메모 우선)
+      var _pd=exactDate?null:getMonthPeriod(lastSameMonth);
+      var _pStart=(_pd&&_pd.start)?_pd.start:"";
       return {
         amount:pastTotal,
-        date:exactDate||lastSameMonth+" (추정)",
+        date:exactDate||_pStart||lastSameMonth,
         source:"auto",
-        exactDate:!!exactDate
+        exactDate:!!exactDate,
+        periodDate:!exactDate&&!!_pStart
       };
     }
     lastSameMonth=m;
@@ -5297,7 +5302,7 @@ function gpRowHTML(e,isLeave,idx,editingUid,cols){
   h+='<td style="padding:'+(isEditing?"2px 3px":"4px 6px")+';text-align:right">'+(isEditing?inp("houseAllow",merged.houseAllow,true,'oninput="gpRecalcTotal(\''+esc(uid)+'\')"'):fmtN(merged.houseAllow))+'</td>';
   h+='<td style="padding:'+(isEditing?"2px 3px":"4px 6px")+';text-align:right;font-weight:800;color:#1a3a5c">'+(isEditing?('<span id="gp_'+esc(uid)+'_totalPayDisp" title="기본월급여+기타수당(고정)+주택보조금 자동 합산">'+fmtN(merged.totalPay)+'</span>'):fmtN(merged.totalPay))+'</td>';
   var prevSrc=prev?prev.source:"need";
-  var isExact=prev&&prev.exactDate;
+  var isExact=prev&&(prev.exactDate||prev.periodDate);// 급여기간 시작일로 잡은 날짜도 '추정' 표시 없이 일반 날짜로
   var prevBg="";
   var prevColor="#9E9E9E";
   if(prevSrc==="auto"&&!isExact){prevBg="background:#FFF3E0;";prevColor="#E65100";}
@@ -11662,6 +11667,9 @@ function onGlobalRemoteChange(key,data){
       if(data.GRADE_C){Object.keys(GRADE_C).forEach(function(k){delete GRADE_C[k];});Object.assign(GRADE_C,data.GRADE_C);}
       if(data.hiddenMonths)hiddenMonths=data.hiddenMonths;
       if(data.monthColors)monthColors=data.monthColors;
+      // 다른 창/PC에서 저장한 생일 수기명단·원장 보직일도 받아온다 — 안 받으면 이 창이 옛 값(빈 값)으로 덮어써 지워버림
+      if(data.birthdayManual)GLOBAL_BIRTHDAY_MANUAL=Array.isArray(data.birthdayManual)?data.birthdayManual:Object.keys(data.birthdayManual).map(function(k){return data.birthdayManual[k];});
+      if(data.directorDates&&typeof data.directorDates==="object")GLOBAL_DIRECTOR_DATES=data.directorDates;
     }else if(key==="history"){
       state.history=data._payload||[];
     }
@@ -12641,464 +12649,254 @@ function dzApply() {
 }
 
 
-// ===== 노무점검 탭 v4 (입사자/기존재직자/퇴사자 3블록) =====
-var LABOR_LS_KEY = "hrLaborDocScan_v1";
-var LABOR_CT_KEY = "hrLaborContracts_v1";
-
-function laborDocData() {
-  try { var s = localStorage.getItem(LABOR_LS_KEY); return s ? JSON.parse(s) : null; } catch (e) { return null; }
+// ===== 노무점검 탭 v5 (팀장 보고용) =====
+// 위: 캠퍼스별 기안서 점검 결과 + 서류 현황 요약 / 아래: 당월 입사자·급여인상자·퇴사자 서류 확인(체크·요청일 입력)
+// 저장: 그 달 데이터 안의 laborCheck (서버 저장 → 다른 PC와 공유). 키 = 종류|캠퍼스|이름|주민앞자리
+function laborIsReg(g) { g = String(g || "").trim(); return g === "" || g === "정규직" || g === "단기근로"; }
+function laborKeyOf(r) {
+  var nm = "";
+  try { nm = parseRawName(r.name || "").name || ""; } catch (e) { }
+  nm = nm || String(r.name || "");
+  var m = String(r._uid || "").match(/^(\d{6,7})_/);
+  var base = (r.type || "") + "|" + (r.campus || "") + "|" + nm + "|";
+  function safe(s) { return String(s).replace(/[.#$\[\]\/]/g, ""); }// Firebase 금지문자 제거(저장키와 조회키 일치)
+  return { full: safe(base + (m ? m[1] : "")), base: safe(base) };
 }
-function laborCtData() {
-  try { var s = localStorage.getItem(LABOR_CT_KEY); return s ? JSON.parse(s) : null; } catch (e) { return null; }
+function laborGetCheck(r, md) {
+  var lc = (md || D()).laborCheck || {}, k = laborKeyOf(r);
+  return lc[k.full] || lc[k.base] || {};
 }
-
-// ── 급여 검증 기준 (점검표 '계산기' 시트 공식) ──
-var LABOR_STD = {
-  "2025": { min: 10030, hrs: 209, meal: 100000, maxOT: 52 },
-  "2026": { min: 10320, hrs: 209, meal: 100000, maxOT: 52 }
-};
-function laborStd(year) {
-  var s = LABOR_STD[year] || LABOR_STD["2026"];
-  var baseMin = Math.ceil(s.min * s.hrs / 1000) * 1000;
-  var cap = Math.ceil((baseMin + s.meal) * (s.hrs + s.maxOT * 1.5) / s.hrs / 10) * 10;
-  return { min: s.min, hrs: s.hrs, meal: s.meal, maxOT: s.maxOT, baseMin: baseMin, cap: cap };
+// 서류 한 종류의 상태: ok(있음) / req(없음·요청함) / miss(없음·미요청). 요청일은 사람 한 줄에 1차·2차 하나씩(서류 공통, ctReq·ctReq2에 저장)
+function laborDocState(chk, f) { if (chk && chk[f]) return "ok"; return (chk && (chk.ctReq || chk.ctReq2 || chk.rsReq || chk.rsReq2)) ? "req" : "miss"; }
+function laborRowMiss(x) {
+  if (laborDocState(x.chk, "ct") !== "ok") return true;
+  return x.type === "퇴사" && laborDocState(x.chk, "rs") !== "ok";
 }
-function laborPayExpect(C, year) {
-  var st = laborStd(year);
-  if (!C || C <= 0) return null;
-  if (C < st.baseMin + st.meal) return { verdict: "최저임금미달", st: st };
-  if (C <= st.cap) return { base: st.baseMin, meal: st.meal, ot: C - st.baseMin - st.meal, st: st };
-  var ot = Math.ceil(C / (st.hrs + st.maxOT * 1.5) * st.maxOT * 1.5 / 10) * 10;
-  return { base: C - ot - st.meal, meal: st.meal, ot: ot, st: st };
-}
-
-// 판독 JSON 업로드 (이름+폴더 기준 병합)
-function laborUploadContracts(el) {
-  var f = el.files && el.files[0]; if (!f) return;
-  var rd = new FileReader();
-  rd.onload = function (e) {
-    try {
-      var j = JSON.parse(e.target.result);
-      var people = j.people || [];
-      if (!people.length) { notify("people 항목이 없습니다", "warn"); return; }
-      var cur = laborCtData() || { people: [] };
-      people.forEach(function (p) {
-        var i = cur.people.findIndex(function (q) { return q.name === p.name && q.folder === p.folder; });
-        if (i >= 0) cur.people[i] = p; else cur.people.push(p);
-      });
-      cur.updatedAt = new Date().toISOString();
-      localStorage.setItem(LABOR_CT_KEY, JSON.stringify(cur));
-      notify("계약서 판독 " + people.length + "건 반영 (누적 " + cur.people.length + "건)", "ok");
-      render();
-    } catch (err) { notify("JSON 읽기 실패: " + err.message, "warn"); }
-  };
-  rd.readAsText(f, "utf-8");
-  el.value = "";
-}
-
-// 판독 데이터에서 이름으로 찾기
-function laborCtFind(name) {
-  var ctd = laborCtData();
-  if (!ctd) return null;
-  var nk = dzNameKey(name), best = null, bestSc = 0;
-  ctd.people.forEach(function (p) {
-    var sc = dzNameScore(nk, dzNameKey(p.name));
-    if (sc > bestSc) { bestSc = sc; best = p; }
+// 당월 입사·인상·퇴사 기록 (정규직·단기근로), 캠퍼스순 → 날짜순
+function laborRowsOfMonth(md) {
+  md = md || D();// md를 주면 그 달, 안 주면 지금 보고 있는 달
+  var order = {};
+  ((md.deptData && md.deptData.campuses) || []).forEach(function (c, i) { order[c.name] = i; });
+  var rows = [], etc = 0;
+  (md.inoutRecords || []).forEach(function (r) {
+    if (r.type !== "입사" && r.type !== "인상" && r.type !== "퇴사") return;
+    if (!laborIsReg(r.gubn)) { etc++; return; }
+    rows.push({ r: r, type: r.type, key: laborKeyOf(r), chk: laborGetCheck(r, md) });
   });
-  return bestSc >= 5 ? best : null;
-}
-// 판독 검증 → {bad:[], pay:[[항목,계약값,기대값,OK]], ct}
-function laborCtVerify(ct, year) {
-  var bad = [], pay = [], st = laborStd(year);
-  if (!ct) return null;
-  if (ct.formYear && String(ct.formYear) !== String(year)) bad.push("양식연도 " + ct.formYear + " (" + year + " 아님)");
-  if (ct.formType === "정규직") {
-    var C = +ct.monthlyTotal || 0;
-    var ex = laborPayExpect(C, year);
-    if (ex && ex.verdict === "최저임금미달") bad.push("최저임금 미달");
-    else if (ex) {
-      [["기본급", +ct.basePay || 0, ex.base], ["식대", +ct.meal || 0, ex.meal], ["연장근로수당", +ct.otPay || 0, ex.ot]].forEach(function (p) {
-        var ok = Math.abs(p[1] - p[2]) <= 10;
-        if (!ok) bad.push(p[0] + " " + p[1].toLocaleString() + "→" + p[2].toLocaleString());
-        pay.push([p[0], p[1], p[2], ok]);
-      });
-      pay.push(["월 합계", C, C, true]);
-    }
-    if (ct.work) {
-      var wH = +ct.work.weeklyH || 0, dH = +ct.work.dailyH || 0;
-      if (wH && wH !== 40) bad.push("주 " + wH + "h (≠40)");
-      else if (!wH && dH && dH !== 8) bad.push("일 " + dH + "h (≠8)");
-    }
-  } else if (ct.formType === "단시간") {
-    var hw = +ct.hourlyWage || 0, wwh = +ct.weeklyWorkH || 0, hol = +ct.weeklyHolidayH || 0, mp = +ct.monthlyPay || 0;
-    var hwOk = !hw || hw >= st.min;
-    if (!hwOk) bad.push("시급 " + hw.toLocaleString() + " < 최저 " + st.min.toLocaleString());
-    pay.push(["시급", hw, st.min, hwOk]);
-    if (wwh) {
-      var expHol = wwh >= 15 ? Math.round(wwh / 5 * 1000) / 1000 : 0;
-      var holOk = Math.abs(hol - expHol) <= 0.09;
-      if (!holOk) bad.push("주휴 " + hol + "h→" + expHol + "h");
-      pay.push(["주휴시간", hol, expHol, holOk]);
-      var expMp = Math.round((wwh + expHol) * hw * 4.345);
-      // 계산값보다 많이 주는 것(올림 지급)은 적법 — 미달만 문제
-      var mpOk = !mp || mp >= expMp - 50;
-      if (!mpOk) bad.push("월급 " + mp.toLocaleString() + "→" + expMp.toLocaleString());
-      pay.push(["월급", mp, expMp, mpOk]);
-    }
-  }
-  (ct.verify && ct.verify.notes || []).forEach(function (n) { bad.push(n); });
-  return { bad: bad, pay: pay, ct: ct };
-}
-
-// 판독 결과 검증 → 툴팁 텍스트 (계약서 셀에 통합)
-function laborCtNote(ctName, year) {
-  var ctd = laborCtData();
-  if (!ctd) return "";
-  var nk = dzNameKey(ctName), best = null, bestSc = 0;
-  ctd.people.forEach(function (p) {
-    var sc = dzNameScore(nk, dzNameKey(p.name));
-    if (sc > bestSc) { bestSc = sc; best = p; }
+  rows.sort(function (a, b) {
+    var oa = order[a.r.campus] !== undefined ? order[a.r.campus] : 999, ob = order[b.r.campus] !== undefined ? order[b.r.campus] : 999;
+    if (oa !== ob) return oa - ob;
+    return String(a.r.date || "").localeCompare(String(b.r.date || ""));
   });
-  if (!best || bestSc < 5) return "";
-  var ct = best, bad = [], st = laborStd(year);
-  if (ct.formYear && String(ct.formYear) !== String(year)) bad.push("양식연도 " + ct.formYear);
-  if (ct.formType === "정규직") {
-    var C = +ct.monthlyTotal || 0;
-    var ex = laborPayExpect(C, year);
-    if (ex && ex.verdict === "최저임금미달") bad.push("최저임금 미달");
-    else if (ex) {
-      if (Math.abs((+ct.basePay || 0) - ex.base) > 10) bad.push("기본급 " + (+ct.basePay).toLocaleString() + "→" + ex.base.toLocaleString());
-      if (Math.abs((+ct.meal || 0) - ex.meal) > 10) bad.push("식대 차이");
-      if (Math.abs((+ct.otPay || 0) - ex.ot) > 10) bad.push("연장수당 " + (+ct.otPay).toLocaleString() + "→" + ex.ot.toLocaleString());
-    }
-    if (ct.work) {
-      var wH = +ct.work.weeklyH || 0, dH = +ct.work.dailyH || 0;
-      if (wH && wH !== 40) bad.push("주 " + wH + "h(≠40)");
-      else if (!wH && dH && dH !== 8) bad.push("일 " + dH + "h(≠8)");
-    }
-  } else if (ct.formType === "단시간") {
-    var hw = +ct.hourlyWage || 0, wwh = +ct.weeklyWorkH || 0, hol = +ct.weeklyHolidayH || 0, mp = +ct.monthlyPay || 0;
-    if (hw && hw < st.min) bad.push("시급 미달(" + hw.toLocaleString() + ")");
-    if (wwh) {
-      var expHol = wwh >= 15 ? wwh / 5 : 0;
-      if (Math.abs(hol - expHol) > 0.09) bad.push("주휴 오류");
-      var expMp = Math.round((wwh + expHol) * hw * 4.345);
-      if (mp && Math.abs(mp - expMp) > 50) bad.push("월급 " + mp.toLocaleString() + "→" + expMp.toLocaleString());
-    }
-  }
-  (ct.verify && ct.verify.notes || []).forEach(function (n) { bad.push(n); });
-  var head = "[판독] " + (ct.formType || "") + " " + (ct.contractStart || "") + "~" + (ct.contractEnd || "");
-  return head + (bad.length ? " ⚠ " + bad.join(" / ") : " ✓ 검증통과");
+  rows.forEach(function (x, i) { x.i = i; });
+  rows.etc = etc;
+  return rows;
 }
-
-// 문서함 폴더 캠퍼스명 ↔ HR 캠퍼스명 (느슨)
-function laborCampusHit(docCampus, hrCampus) {
-  var d = String(docCampus || "").trim(), h = String(hrCampus || "").trim();
-  if (!d || !h) return false;
-  if (d === h) return true;
-  if (/엠$/.test(d) && d.replace(/엠$/, "M") === h) return true;
-  if (d.indexOf("수지") === 0 && h.indexOf("수지") === 0) return true;
-  return false;
-}
-
-// 파일명 목록에서 서류 찾기
-function laborFilesOf(docRow) { return String(docRow && docRow.files || ""); }
-function laborHasCt(files) { return /계약서|근로계약|연봉계약|contract/i.test(files); }
-function laborHasRecentCt(files, year) {
-  var yy = String(year).slice(2);
-  var list = files.split(/\s*,\s*/).filter(function (f) { return /계약서|근로계약|연봉계약|contract/i.test(f); });
-  if (!list.length) return "X";
-  var recent = list.some(function (f) {
-    if (f.indexOf(String(year)) >= 0) return true;                       // "2026-2027 ..."
-    return new RegExp("(^|[^-0-9])" + yy + "[\\s._년]").test(f);          // "26 홍길동..." ("25-26"의 26은 제외)
+// 기안서 점검 (기안서 탭과 같은 기준: 정규직·단기근로의 입사·인상·수당, "-"=해당없음 제외)
+function laborDraftStat(cp, md) {
+  md = md || D();
+  var items = [];
+  (md.inoutRecords || []).forEach(function (r) { if ((r.type === "입사" || r.type === "인상") && (!cp || r.campus === cp)) items.push(r); });
+  (md.rawRecords || []).forEach(function (r) { if (String(r.empId || "").indexOf("수당") >= 0 && (!cp || r.campus === cp)) items.push(r); });
+  var need = 0, done = 0;
+  items.forEach(function (r) {
+    if (!laborIsReg(r.gubn)) return;
+    var d = String(r.draftNo || "").trim();
+    if (d === "-") return;
+    need++; if (d) done++;
   });
-  return recent ? "O" : "구버전";
+  return { need: need, done: done, rate: need ? Math.round(done / need * 100) : 0 };
 }
-
-// 문서함에서 이름으로 찾기
-function laborFindDoc(name, campus) {
-  var scan = laborDocData();
-  if (!scan || !scan.rows) return null;
-  var nk = dzNameKey(name), best = null, bestSc = 0;
-  scan.rows.forEach(function (dr) {
-    if (campus && !laborCampusHit(dr.campus, campus)) return;
-    var sc = dzNameScore(nk, dzNameKey(dr.title));
-    if (sc > bestSc) { bestSc = sc; best = dr; }
+function laborStat(rows) {
+  var s = { join: 0, joinOk: 0, raise: 0, raiseOk: 0, out: 0, outRs: 0, outCt: 0, miss: 0, req: 0 };
+  rows.forEach(function (x) {
+    function tally(f) { var st = laborDocState(x.chk, f); if (st !== "ok") { s.miss++; if (st === "req") s.req++; } return st === "ok"; }
+    if (x.type === "입사") { s.join++; if (tally("ct")) s.joinOk++; }
+    else if (x.type === "인상") { s.raise++; if (tally("ct")) s.raiseOk++; }
+    else { s.out++; if (tally("rs")) s.outRs++; if (tally("ct")) s.outCt++; }
   });
-  return bestSc >= 5 ? best : null;
+  return s;
 }
-
-// ── 3블록 대상자 수집 ──
-function laborCollect3(year) {
-  var joiners = [], leavers = [], seen = {};
-  Object.keys(MONTHS_DATA).forEach(function (mk) {
-    var recs = (MONTHS_DATA[mk] && MONTHS_DATA[mk].inoutRecords) || [];
-    recs.forEach(function (r) {
-      if (r.type !== "입사" && r.type !== "퇴사") return;
-      var d = dzDate(r.date) || String(r.date || "");
-      // 연도 판정 느슨하게: "2026-..." / "26-10-01" / "2026.10.1" 등 모두 인정
-      var yy = String(year).slice(2);
-      var yrHit = String(d).indexOf(String(year)) >= 0 || new RegExp("^" + yy + "[-./]").test(String(d).trim());
-      if (!yrHit) return;
-      var g = String(r.gubn || "").trim();
-      var key = r.type + "|" + (r.name || "") + "|" + (r.campus || "");
-      if (seen[key]) return;
-      seen[key] = 1;
-      var rec = { name: r.name || "", campus: r.campus || "", gubn: g, grade: r.grade || "", date: d };
-      (r.type === "입사" ? joiners : leavers).push(rec);
-    });
-  });
-  // 기존 재직자 = 문서함 재직 문서 전체 − 올해 입사자
-  var incumbents = [];
-  var scan = laborDocData();
-  if (scan && scan.rows) {
-    var joinKeys = {};
-    joiners.forEach(function (r) { joinKeys[dzNameKey(r.name).ko || dzNameKey(r.name).en] = 1; });
-    scan.rows.forEach(function (dr) {
-      if (!/^재직/.test(String(dr.sts || "")) || /->\s*퇴직/.test(String(dr.sts || ""))) return;
-      var nk = dzNameKey(dr.title);
-      if (joinKeys[nk.ko || nk.en]) return;
-      incumbents.push(dr);
-    });
-  }
-  return { joiners: joiners, leavers: leavers, incumbents: incumbents };
+// 체크·요청일·비고 저장 (i = 화면에 그릴 때의 행 번호)
+function laborSetCheck(i, field, val) {
+  var row = (window._laborRows || [])[i];
+  if (!row) return;
+  var md = D();
+  if (!md.laborCheck) md.laborCheck = {};
+  var k = row.key, cur = md.laborCheck[k.full] || md.laborCheck[k.base] || {}, o = {};
+  Object.keys(cur).forEach(function (x) { o[x] = cur[x]; });
+  if (typeof val === "string") val = val.trim();
+  if (val === "" || val === false || val == null) delete o[field]; else o[field] = val;
+  if (field === "ctReq") delete o.rsReq;
+  if (field === "ctReq2") delete o.rsReq2;
+  if (k.base !== k.full && md.laborCheck[k.base]) delete md.laborCheck[k.base];// 주민번호 없던 시절 키 → 정식 키로 옮김
+  if (Object.keys(o).length) md.laborCheck[k.full] = o; else delete md.laborCheck[k.full];
+  scheduleSave();
+  if (field !== "memo") render();
 }
-
-function laborMarkCell(v, note) {
-  var color = v === "O" ? "#2E7D32" : (v === "X" ? "#C62828" : (v === "구버전" ? "#E65100" : "#bbb"));
-  var bg = (v === "X" || v === "구버전") ? "#FFEBEE" : "transparent";
-  return '<td style="padding:5px 9px;text-align:center;font-weight:800;color:' + color + ';background:' + bg + (note ? ';cursor:help' : '') + '" title="' + esc(note || "") + '">' + esc(v) + '</td>';
-}
-
-// ── 화면 (가로 3분할 + 행 클릭 상세) ──
-function laborToggle(k) {
+// 보고용 보기에서 사람 줄을 눌러 비고 펼치기/접기
+function laborToggleMemo(i) {
+  var row = (window._laborRows || [])[i];
+  if (!row) return;
   if (!state.laborOpen) state.laborOpen = {};
+  var k = curMonth + "|" + row.key.full;
   state.laborOpen[k] = !state.laborOpen[k];
   render();
 }
-// 상세 펼침 행 HTML
-function laborDetailHtml(name, files, year, span) {
-  var ct = laborCtFind(name);
-  var v = ct ? laborCtVerify(ct, year) : null;
-  var h = '<tr><td colspan="' + span + '" style="padding:8px 12px;background:#f8fafc;border-bottom:2px solid #e3e8ee;font-size:10.5px;line-height:1.8">';
-  if (ct) {
-    h += '<b style="color:#4527A0">' + esc(ct.formType || "") + '</b>';
-    h += ' · 계약기간 <b>' + esc(ct.contractStart || "?") + ' ~ ' + esc(ct.contractEnd || "?") + '</b>';
-    if (ct.formYear) h += ' · ' + esc(String(ct.formYear)) + '년 양식';
-    if (ct.campusOnContract) h += ' · 계약서상 ' + esc(ct.campusOnContract);
-    if (ct.work && (ct.work.summary || ct.work.weeklyH)) {
-      h += '<br>근무 ' + esc(ct.work.summary || "") + (ct.work.weeklyH ? ' · 주 ' + ct.work.weeklyH + 'h' : '');
-    }
-    if (v && v.pay.length) {
-      h += '<br><table style="border-collapse:collapse;margin-top:3px;font-size:10px">';
-      h += '<tr style="color:#888"><td style="padding:1px 8px 1px 0">임금항목</td><td style="padding:1px 8px;text-align:right">계약서</td><td style="padding:1px 8px;text-align:right">기준</td><td></td></tr>';
-      v.pay.forEach(function (p) {
-        h += '<tr><td style="padding:1px 8px 1px 0">' + esc(p[0]) + '</td>';
-        h += '<td style="padding:1px 8px;text-align:right">' + (typeof p[1] === "number" ? p[1].toLocaleString() : esc(p[1])) + '</td>';
-        h += '<td style="padding:1px 8px;text-align:right;color:#888">' + (typeof p[2] === "number" ? p[2].toLocaleString() : esc(p[2])) + '</td>';
-        h += '<td style="font-weight:800;color:' + (p[3] ? "#2E7D32" : "#C62828") + '">' + (p[3] ? "✓" : "✗") + '</td></tr>';
-      });
-      h += '</table>';
-    }
-    if (v && v.bad.length) h += '<div style="color:#C62828;font-weight:700;margin-top:2px">⚠ ' + esc(v.bad.join(" / ")) + '</div>';
-    else if (v) h += '<div style="color:#2E7D32;font-weight:700;margin-top:2px">✓ 검증 통과</div>';
-  } else {
-    h += '<span style="color:#999">계약서 판독 데이터 없음 — 판독 JSON을 업로드하면 계약기간·근무시간·임금구성 검증이 표시됩니다</span>';
-  }
-  if (files) h += '<div style="color:#8a90a0;margin-top:3px;word-break:break-all">📎 ' + esc(files) + '</div>';
-  h += '</td></tr>';
-  return h;
-}
+function laborMD(d) { var m = String(d || "").match(/\d{4}-(\d{1,2})-(\d{1,2})/); return m ? (("0" + m[1]).slice(-2) + "." + ("0" + m[2]).slice(-2)) : String(d || ""); }
 
 function renderLabor() {
-  var year = state.laborYear || String(new Date().getFullYear());
   var selCp = state.laborCampus || "전체";
-  var col = laborCollect3(year);
-  var scan = laborDocData();
-  var open_ = state.laborOpen || {};
+  var report = !!state.laborReport;
+  var all = laborRowsOfMonth();
+  window._laborRows = all;
+  var campuses = DD().campuses.map(function (c) { return c.name; }).filter(function (n) { try { return !isCampusClosed(n); } catch (e) { return true; } });
+  all.forEach(function (x) { var c = x.r.campus || ""; if (c && campuses.indexOf(c) < 0) campuses.push(c); });
+  if (selCp !== "전체" && campuses.indexOf(selCp) < 0) selCp = "전체";
 
-  var campuses = ["전체"];
-  col.joiners.concat(col.leavers).forEach(function (r) { if (r.campus && campuses.indexOf(r.campus) < 0) campuses.push(r.campus); });
-  col.incumbents.forEach(function (d) { if (d.campus && campuses.indexOf(d.campus) < 0) campuses.push(d.campus); });
-
-  var joiners = col.joiners, leavers = col.leavers, incumbents = col.incumbents;
-  if (selCp !== "전체") {
-    joiners = joiners.filter(function (r) { return r.campus === selCp; });
-    leavers = leavers.filter(function (r) { return r.campus === selCp; });
-    incumbents = incumbents.filter(function (d) { return d.campus === selCp || laborCampusHit(d.campus, selCp); });
+  var scope = selCp === "전체" ? all : all.filter(function (x) { return x.r.campus === selCp; });
+  var st = laborStat(scope), ds = laborDraftStat(selCp === "전체" ? null : selCp);
+  var card = "background:#fff;border-radius:12px;border:1px solid #ECECEE;box-shadow:0 1px 2px rgba(20,20,40,.025),0 4px 14px rgba(20,20,40,.04)";
+  var th = "padding:6px 8px;text-align:center;font-weight:700;color:#666;border-bottom:1.5px solid #e0e0e0;font-size:10px;white-space:nowrap;background:#f5f5f5";
+  var td = "padding:6px 8px;font-size:11px";
+  function tgl(on, label, js) {
+    return '<button onclick="' + js + '" style="padding:6px 13px;border-radius:7px;font-size:11px;font-weight:700;font-family:inherit;cursor:pointer;border:1.5px solid ' + (on ? "#4527A0" : "#ddd") + ';background:' + (on ? "#4527A0" : "#fff") + ';color:' + (on ? "#fff" : "#666") + '">' + label + '</button>';
   }
 
-  var h = '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px">';
+  // ── 상단 바 ──
+  var h = '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">';
   h += '<span style="font-size:13px;font-weight:800;color:#4527A0">🧾 노무점검</span>';
-  h += '<select onchange="state.laborYear=this.value;render()" style="padding:6px 10px;border:1px solid #E5E7EB;border-radius:7px;font-size:11px;font-weight:600;font-family:inherit">';
-  ["2025", "2026", "2027"].forEach(function (y) { h += '<option value="' + y + '"' + (y === year ? " selected" : "") + '>' + y + '년</option>'; });
-  h += '</select>';
+  h += '<span style="font-size:11px;font-weight:700;color:#26262b;background:#EDE7F6;padding:3px 10px;border-radius:10px">' + esc(curMonth) + '</span>';
   h += '<select onchange="state.laborCampus=this.value;render()" style="padding:6px 10px;border:1px solid #E5E7EB;border-radius:7px;font-size:11px;font-weight:600;font-family:inherit">';
-  campuses.forEach(function (c) { h += '<option value="' + esc(c) + '"' + (c === selCp ? " selected" : "") + '>' + esc(c) + '</option>'; });
+  ["전체"].concat(campuses).forEach(function (c) { h += '<option value="' + esc(c) + '"' + (c === selCp ? " selected" : "") + '>' + esc(c) + '</option>'; });
   h += '</select>';
-  h += '<span style="font-size:10px;color:' + (scan ? "#2E7D32" : "#C62828") + '">' + (scan ? "문서함 " + scan.rows.length + "건" : "⚠ 문서함 데이터 없음") + '</span>';
-  var ctd = laborCtData();
-  h += '<span style="font-size:10px;color:' + (ctd ? "#2E7D32" : "#999") + '">' + (ctd ? "판독 " + ctd.people.length + "명" : "판독 데이터 없음") + '</span>';
-  h += '<div style="margin-left:auto;display:flex;gap:6px;align-items:center">';
-  h += '<label style="padding:6px 14px;border:1px solid #ddd;border-radius:7px;background:#fff;cursor:pointer;font-size:11px;font-weight:600">📂 문서함 엑셀<input type="file" accept=".xls,.xlsx" style="display:none" onchange="laborUploadScan(this)"></label>';
-  h += '<label style="padding:6px 14px;border:1px solid #ddd;border-radius:7px;background:#fff;cursor:pointer;font-size:11px;font-weight:600">📑 판독 JSON<input type="file" accept=".json" style="display:none" onchange="laborUploadContracts(this)"></label>';
-  h += '<button style="padding:6px 14px;border:1px solid #ddd;border-radius:7px;background:#fff;cursor:pointer;font-size:11px;font-family:inherit;font-weight:600" onclick="laborExport()">⬇ 내보내기</button>';
+  h += '<div style="margin-left:auto;display:flex;gap:6px">';
+  h += tgl(report, "보고용 보기", "state.laborReport=!state.laborReport;render()");
   h += '</div></div>';
 
-  function colBlock(title, color, header, bodyHtml, cnt, missCnt) {
-    var b = '<div style="flex:1;min-width:300px;display:flex;flex-direction:column">';
-    b += '<div style="background:#fff;border-radius:12px 12px 0 0;border:1px solid #ECECEE;border-bottom:0;padding:9px 12px;display:flex;align-items:center;gap:8px;border-left:4px solid ' + color + '">';
-    b += '<span style="font-size:12px;font-weight:800;color:' + color + '">' + title + '</span>';
-    b += '<span style="font-size:11px;color:#aaa">' + cnt + '명</span>';
-    if (missCnt > 0) b += '<span style="font-size:10px;background:#FFEBEE;color:#C62828;padding:2px 8px;border-radius:10px;font-weight:700">미비 ' + missCnt + '</span>';
-    b += '</div>';
-    b += '<div style="background:#fff;border-radius:0 0 12px 12px;border:1px solid #ECECEE;overflow:hidden"><div style="overflow-y:auto;max-height:560px"><table style="width:100%;border-collapse:collapse;font-size:11px">';
-    b += '<thead><tr style="background:#f5f5f5">';
-    header.forEach(function (c) { b += '<th style="padding:6px 8px;text-align:left;font-weight:700;color:#666;border-bottom:1px solid #ECECEE;white-space:nowrap;font-size:10px;position:sticky;top:0;background:#f5f5f5;z-index:1">' + c + '</th>'; });
-    b += '</tr></thead><tbody>' + bodyHtml + '</tbody></table></div></div></div>';
-    return b;
+  // ── 요약 카드 ──
+  function kpi(title, big, sub, bad) {
+    return '<div style="' + card + ';padding:10px 14px;border-left:4px solid ' + (bad ? "#C62828" : "#2E7D32") + '"><div style="font-size:10px;color:#888;font-weight:700">' + title + '</div><div style="font-size:19px;font-weight:800;color:#1a3a5c;margin-top:2px">' + big + '</div><div style="font-size:10.5px;font-weight:700;margin-top:2px;color:' + (bad ? "#C62828" : "#2E7D32") + '">' + sub + '</div></div>';
   }
-  function mk(v) {
-    var color = v === "O" ? "#2E7D32" : (v === "X" ? "#C62828" : (v === "구버전" ? "#E65100" : "#bbb"));
-    var bg = (v === "X" || v === "구버전") ? "#FFEBEE" : "transparent";
-    return '<td style="padding:5px 8px;text-align:center;font-weight:800;color:' + color + ';background:' + bg + '">' + esc(v) + '</td>';
-  }
-
-  // ① 입사자
-  var jMiss = 0, jHtml = "";
-  joiners.forEach(function (r, i) {
-    var doc = laborFindDoc(r.name, r.campus);
-    var files = laborFilesOf(doc);
-    var ctM = doc ? (laborHasCt(files) ? "O" : "X") : "?";
-    var nda = doc ? (/서약서/.test(files) ? "O" : "X") : "?";
-    if (ctM !== "O" || nda !== "O") jMiss++;
-    var k = "j" + i;
-    jHtml += '<tr onclick="laborToggle(\'' + k + '\')" style="cursor:pointer;border-bottom:1px solid #f5f5f5;background:' + (open_[k] ? "#eef3fb" : (i % 2 ? "#fafafa" : "#fff")) + '">';
-    jHtml += '<td style="padding:5px 8px;font-weight:700;white-space:nowrap">' + esc(r.name) + '</td>';
-    jHtml += '<td style="padding:5px 8px;font-size:10px">' + esc(selCp === "전체" ? r.campus : (r.grade || "")) + '</td>';
-    jHtml += '<td style="padding:5px 8px;font-size:10px;color:#888;white-space:nowrap">' + esc((r.date || "").slice(5)) + '</td>';
-    jHtml += mk(ctM) + mk(nda) + '</tr>';
-    if (open_[k]) jHtml += laborDetailHtml(r.name, files, year, 5);
-  });
-  // ② 재직자
-  var iMiss = 0, iHtml = "";
-  incumbents.forEach(function (d, i) {
-    var mark = laborHasRecentCt(laborFilesOf(d), year);
-    if (mark !== "O") iMiss++;
-    var k = "i" + i;
-    iHtml += '<tr onclick="laborToggle(\'' + k + '\')" style="cursor:pointer;border-bottom:1px solid #f5f5f5;background:' + (open_[k] ? "#eef3fb" : (i % 2 ? "#fafafa" : "#fff")) + '">';
-    iHtml += '<td style="padding:5px 8px;font-weight:700">' + esc(d.title) + '</td>';
-    iHtml += '<td style="padding:5px 8px;font-size:10px">' + esc(selCp === "전체" ? d.campus : (d.sts || "")) + '</td>';
-    iHtml += mk(mark) + '</tr>';
-    if (open_[k]) iHtml += laborDetailHtml(d.title, laborFilesOf(d), year, 3);
-  });
-  // ③ 퇴사자
-  var lMiss = 0, lHtml = "";
-  leavers.forEach(function (r, i) {
-    var doc = laborFindDoc(r.name, r.campus);
-    var files = laborFilesOf(doc);
-    var ctM = doc ? (laborHasCt(files) ? "O" : "X") : "?";
-    var rsg = doc ? (/사직서|사직원/.test(files) ? "O" : "X") : "?";
-    if (ctM !== "O" || rsg !== "O") lMiss++;
-    var k = "l" + i;
-    lHtml += '<tr onclick="laborToggle(\'' + k + '\')" style="cursor:pointer;border-bottom:1px solid #f5f5f5;background:' + (open_[k] ? "#eef3fb" : (i % 2 ? "#fafafa" : "#fff")) + '">';
-    lHtml += '<td style="padding:5px 8px;font-weight:700;white-space:nowrap">' + esc(r.name) + '</td>';
-    lHtml += '<td style="padding:5px 8px;font-size:10px;color:#888;white-space:nowrap">' + esc((r.date || "").slice(5)) + '</td>';
-    lHtml += mk(ctM) + mk(rsg) + '</tr>';
-    if (open_[k]) lHtml += laborDetailHtml(r.name, files, year, 4);
-  });
-
-  h += '<div style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap">';
-  h += colBlock("📥 입사자 " + year, "#2E7D32", ["성명", selCp === "전체" ? "캠퍼스" : "직책", "입사일", "계약서", "서약서"], jHtml || '<tr><td colspan="5" style="padding:24px;text-align:center;color:#bbb;font-size:11px">없음</td></tr>', joiners.length, jMiss);
-  h += colBlock("👥 기존 재직자", "#1565C0", ["성명(문서)", selCp === "전체" ? "캠퍼스" : "상태", year + " 계약서"], iHtml || '<tr><td colspan="3" style="padding:24px;text-align:center;color:#bbb;font-size:11px">' + (scan ? "없음" : "문서함 엑셀 업로드 필요") + '</td></tr>', incumbents.length, iMiss);
-  h += colBlock("📤 퇴사자 " + year, "#C62828", ["성명", "퇴사일", "계약서", "사직서"], lHtml || '<tr><td colspan="4" style="padding:24px;text-align:center;color:#bbb;font-size:11px">없음</td></tr>', leavers.length, lMiss);
+  h += '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:12px">';
+  h += kpi("기안서 점검", ds.need ? ds.rate + "%" : "-", ds.need ? ("완료 " + ds.done + " / 대상 " + ds.need + (ds.need > ds.done ? " · 미작성 " + (ds.need - ds.done) : "")) : "대상 없음", ds.need > ds.done);
+  h += kpi("입사자", st.join + "명", st.join ? (st.join === st.joinOk ? "근로계약서 전원 확인" : "근로계약서 미비 " + (st.join - st.joinOk) + "명") : "해당 없음", st.join > st.joinOk);
+  h += kpi("급여인상자", st.raise + "명", st.raise ? (st.raise === st.raiseOk ? "근로계약서 전원 확인" : "근로계약서 미비 " + (st.raise - st.raiseOk) + "명") : "해당 없음", st.raise > st.raiseOk);
+  var outBad = (st.out - st.outRs) + (st.out - st.outCt);
+  h += kpi("퇴사자", st.out + "명", st.out ? (outBad ? "사직서 미비 " + (st.out - st.outRs) + " · 계약서 미비 " + (st.out - st.outCt) : "사직서·계약서 전원 확인") : "해당 없음", outBad > 0);
   h += '</div>';
 
-  h += '<div style="font-size:10px;color:#9da3ab;line-height:1.7;margin-top:10px">행을 클릭하면 계약기간·근무/휴게시간·임금 구성 검증(판독 JSON 기준)과 첨부 파일명이 펼쳐집니다 · 기존 재직자 「구버전」= 계약서는 있으나 ' + year + '년 것이 아님 · "?" = 문서함에서 같은 캠퍼스·이름 문서를 못 찾음</div>';
-  return h;
-}
-
-// 문서함 엑셀 업로드 (기존 유지)
-function laborUploadScan(el) {
-  var f = el.files && el.files[0]; if (!f) return;
-  var rd = new FileReader();
-  rd.onload = function (e) {
-    try {
-      var wb = XLSX.read(new Uint8Array(e.target.result), { type: "array" });
-      var rows = [];
-      wb.SheetNames.forEach(function (sn) {
-        var arr = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, defval: "" });
-        if (!arr.length) return;
-        var hd = arr[0].map(function (x) { return String(x).trim(); });
-        var iC = hd.indexOf("캠퍼스"), iT = -1, iF = -1, iS = hd.indexOf("상태");
-        hd.forEach(function (x, idx) { if (x.indexOf("성명") === 0) iT = idx; if (x.indexOf("파일명") === 0) iF = idx; });
-        if (iC < 0 || iT < 0 || iF < 0) return;
-        for (var r = 1; r < arr.length; r++) {
-          var row = arr[r];
-          if (!row[iT]) continue;
-          rows.push({ campus: String(row[iC] || "").trim(), group: "", sts: iS >= 0 ? String(row[iS] || "").trim() : "", title: String(row[iT] || "").trim(), files: String(row[iF] || "").trim() });
-        }
-      });
-      if (!rows.length) { notify("인식된 데이터가 없습니다 (캠퍼스/상태/성명/파일명 열 필요)", "warn"); return; }
-      try { localStorage.setItem(LABOR_LS_KEY, JSON.stringify({ uploadedAt: new Date().toISOString(), rows: rows })); } catch (err) { notify("저장 실패: " + err.message, "warn"); return; }
-      notify("문서함 데이터 " + rows.length + "건 불러옴", "ok");
-      render();
-    } catch (err) { notify("파일 읽기 실패: " + err.message, "warn"); }
-  };
-  rd.readAsArrayBuffer(f);
-  el.value = "";
-}
-
-// 내보내기: 3블록 → 3시트
-function laborExport() {
-  var year = state.laborYear || String(new Date().getFullYear());
-  var selCp = state.laborCampus || "전체";
-  var col = laborCollect3(year);
-  var joiners = col.joiners, leavers = col.leavers, incumbents = col.incumbents;
-  if (selCp !== "전체") {
-    joiners = joiners.filter(function (r) { return r.campus === selCp; });
-    leavers = leavers.filter(function (r) { return r.campus === selCp; });
-    incumbents = incumbents.filter(function (d) { return d.campus === selCp || laborCampusHit(d.campus, selCp); });
+  // ── 대상자 (입력 화면: 세 표 같은 칸 구성 / 보고용 보기: 세로 3분할 요약) ──
+  var W = { no: 32, cp: 80, nm: 170, gr: 100, gb: 72, dt: 90, doc: 96, rq: 122, memoMin: 260 };
+  function memoOf(x) { return String(x.chk.memo || "").trim(); }
+  function docsOf(type) { return type === "퇴사" ? [["ct", "계약서"], ["rs", "사직서"]] : [["ct", ""]]; }
+  function dateInput(x, field, val, warn) {
+    return '<input type="date" value="' + esc(val) + '" onchange="laborSetCheck(' + x.i + ',\'' + field + '\',this.value)" style="width:100%;box-sizing:border-box;padding:3px 4px;border:1px solid ' + (val ? "#FFB74D" : (warn ? "#EF9A9A" : "#ddd")) + ';border-radius:4px;font-size:10.5px;font-family:inherit;background:' + (val ? "#FFF8E1" : "#fff") + '">';
   }
-  function xesc(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
-  function sheet(name, header, rows) {
-    var x = '<Worksheet ss:Name="' + xesc(name) + '"><Table>';
-    header.forEach(function (hh) { x += '<Column ss:Width="' + hh[1] + '"/>'; });
-    x += '<Row ss:Height="20">' + header.map(function (hh) { return '<Cell ss:StyleID="hd"><Data ss:Type="String">' + xesc(hh[0]) + '</Data></Cell>'; }).join("") + '</Row>';
-    rows.forEach(function (r) {
-      x += '<Row>' + r.map(function (v) {
-        var st = (v === "X" || v === "구버전" || v === "?") ? "bad" : (v === "O") ? "good" : "n";
-        return '<Cell ss:StyleID="' + st + '"><Data ss:Type="String">' + xesc(v) + '</Data></Cell>';
-      }).join("") + '</Row>';
+  // 입력 화면의 서류 칸 = [있음 체크(퇴사자는 계약서·사직서 두 줄) | 요청일 1차 | 요청일 2차]. 요청일은 그 사람 한 줄에 하나씩(서류 공통)
+  //   서류는 있는데 비고가 적혀 있으면(=잘못 쓴 내용 있음) 주황색 + ⚠ 로 표시
+  function docCells(x, docs) {
+    var sts = docs.map(function (d) { return laborDocState(x.chk, d[0]); });
+    var allOk = sts.every(function (s) { return s === "ok"; });
+    var r1 = x.chk.ctReq || x.chk.rsReq || "", r2 = x.chk.ctReq2 || x.chk.rsReq2 || "", memo = memoOf(x);
+    var dash = '<td style="' + td + ';text-align:center;color:#c0c2c7">-</td>';
+    var c1 = '<td style="' + td + ';padding:4px 5px">';
+    docs.forEach(function (d, k) {
+      var stt = sts[k], warn = stt === "ok" && memo;
+      var bg = warn ? "#FFE0B2" : (stt === "ok" ? "#F1F8E9" : (stt === "req" ? "#FFF3E0" : "#FFEBEE"));
+      c1 += '<label style="display:block;cursor:pointer;font-weight:700;color:' + (warn ? "#E65100" : (stt === "ok" ? "#2E7D32" : "#888")) + ';margin:' + (k ? "3px" : "0") + ' 0 0;padding:3px 4px;border-radius:4px;text-align:center;white-space:nowrap;background:' + bg + '"' + (warn ? ' title="서류는 있으나 비고에 적힌 내용 확인 필요"' : '') + '><input type="checkbox"' + (stt === "ok" ? " checked" : "") + ' onchange="laborSetCheck(' + x.i + ',\'' + d[0] + '\',this.checked)" style="vertical-align:middle;cursor:pointer"> ' + (d[1] || "있음") + (warn ? " ⚠" : "") + '</label>';
     });
-    return x + '</Table><WorksheetOptions xmlns="urn:schemas-microsoft-com:office:excel"><FreezePanes/><SplitHorizontal>1</SplitHorizontal><TopRowBottomPane>1</TopRowBottomPane><ActivePane>2</ActivePane></WorksheetOptions></Worksheet>';
+    c1 += '</td>';
+    if (allOk) return c1 + dash + dash;
+    return c1 + '<td style="' + td + ';padding:4px 5px">' + dateInput(x, "ctReq", r1, true) + '</td><td style="' + td + ';padding:4px 5px">' + dateInput(x, "ctReq2", r2, false) + '</td>';
   }
-  var jr = joiners.map(function (r, i) {
-    var doc = laborFindDoc(r.name, r.campus), files = laborFilesOf(doc);
-    return [String(i + 1), r.name, r.campus, r.grade || r.gubn || "", r.date, doc ? (laborHasCt(files) ? "O" : "X") : "?", doc ? (/서약서/.test(files) ? "O" : "X") : "?", files];
-  });
-  var ir = incumbents.map(function (d, i) {
-    return [String(i + 1), d.title, d.campus, d.sts, laborHasRecentCt(laborFilesOf(d), year), laborFilesOf(d)];
-  });
-  var lr = leavers.map(function (r, i) {
-    var doc = laborFindDoc(r.name, r.campus), files = laborFilesOf(doc);
-    return [String(i + 1), r.name, r.campus, r.date, doc ? (laborHasCt(files) ? "O" : "X") : "?", doc ? (/사직서|사직원/.test(files) ? "O" : "X") : "?", files];
-  });
-  var xml = '<?xml version="1.0" encoding="UTF-8"?>\n<?mso-application progid="Excel.Sheet"?>\n<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">'
-    + '<Styles><Style ss:ID="Default" ss:Name="Normal"><Alignment ss:Vertical="Center"/><Font ss:FontName="맑은 고딕" ss:Size="10"/></Style>'
-    + '<Style ss:ID="hd"><Font ss:FontName="맑은 고딕" ss:Size="10" ss:Bold="1"/><Interior ss:Color="#DCE6F1" ss:Pattern="Solid"/><Alignment ss:Horizontal="Center" ss:Vertical="Center"/></Style>'
-    + '<Style ss:ID="good"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Font ss:FontName="맑은 고딕" ss:Size="10" ss:Color="#2E7D32" ss:Bold="1"/></Style>'
-    + '<Style ss:ID="bad"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Font ss:FontName="맑은 고딕" ss:Size="10" ss:Color="#C00000" ss:Bold="1"/><Interior ss:Color="#FFEBEE" ss:Pattern="Solid"/></Style>'
-    + '<Style ss:ID="n"><Alignment ss:Vertical="Center"/></Style></Styles>';
-  xml += sheet("입사자", [["N.", 32], ["성명", 90], ["캠퍼스", 70], ["직책", 80], ["입사일", 70], ["근로계약서", 66], ["서약서", 56], ["파일명", 420]], jr);
-  xml += sheet("기존재직자", [["N.", 32], ["성명(문서)", 160], ["캠퍼스", 70], ["상태", 70], [year + "년 계약서", 76], ["파일명", 420]], ir);
-  xml += sheet("퇴사자", [["N.", 32], ["성명", 90], ["캠퍼스", 70], ["퇴사일", 70], ["계약서 보존", 70], ["사직서", 56], ["파일명", 420]], lr);
-  xml += '</Workbook>';
-  var blob = new Blob(["﻿", xml], { type: "application/vnd.ms-excel;charset=utf-8" });
-  var a = document.createElement("a"); a.href = URL.createObjectURL(blob);
-  a.download = year + "년_노무점검_" + (selCp === "전체" ? "전캠퍼스" : selCp) + ".xls";
-  document.body.appendChild(a); a.click(); a.remove();
-  notify("내보내기 완료", "ok");
+  function blockHead(title, color, mine) {
+    var missN = mine.filter(laborRowMiss).length, memoN = mine.filter(memoOf).length;
+    var b = '<div style="padding:9px 12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;border-bottom:1px solid #ECECEE">';
+    b += '<span style="font-size:12.5px;font-weight:800;color:' + color + '">' + title + '</span><span style="font-size:11px;color:#aaa">' + mine.length + '명</span>';
+    if (mine.length) b += '<span style="font-size:10px;padding:2px 8px;border-radius:10px;font-weight:700;background:' + (missN ? "#FFEBEE" : "#E8F5E9") + ';color:' + (missN ? "#C62828" : "#2E7D32") + '">' + (missN ? "서류 미비 " + missN + "명" : "서류 전원 확인") + '</span>';
+    if (memoN) b += '<span style="font-size:10px;padding:2px 8px;border-radius:10px;font-weight:700;background:#FFE0B2;color:#E65100">⚠ 비고 ' + memoN + '명</span>';
+    return b + '</div>';
+  }
+  // 입력 화면 표
+  function block(type, title, color, dateLabel) {
+    var isOut = type === "퇴사";
+    var list = scope.filter(function (x) { return x.type === type; });
+    var b = '<div style="' + card + ';overflow:hidden;margin-bottom:14px;border-left:4px solid ' + color + '">' + blockHead(title, color, list);
+    if (!list.length) return b + '<div style="padding:22px;text-align:center;color:#aaa;font-size:11.5px">이번 달 ' + title + ' 없음</div></div>';
+    // [제목, 너비, 왼쪽정렬] — 세 표의 칸 구성·너비가 완전히 같음. 퇴사자는 서류 칸 하나 안에 계약서·사직서 두 줄
+    var cols = [["#", W.no], ["캠퍼스", W.cp, 1], ["이름", W.nm, 1], ["직책", W.gr, 1], ["고용형태", W.gb, 1], [dateLabel, W.dt],
+      [isOut ? "근로계약서<br>사직서" : "근로계약서", W.doc], ["요청일 1차", W.rq], ["요청일 2차", W.rq]];
+    var fixedW = 0; cols.forEach(function (c) { fixedW += c[1]; });
+    b += '<div style="overflow-x:auto"><table style="width:100%;min-width:' + (fixedW + W.memoMin) + 'px;border-collapse:collapse;table-layout:fixed"><colgroup>';
+    cols.forEach(function (c) { b += '<col style="width:' + c[1] + 'px">'; });
+    b += '<col></colgroup><thead><tr>';
+    cols.forEach(function (c) { b += '<th style="' + th + ';white-space:normal;line-height:1.3' + (c[2] ? ";text-align:left" : "") + '">' + c[0] + '</th>'; });
+    b += '<th style="' + th + ';text-align:left">비고 <span style="font-weight:400;color:#9da3ab">(계약서·사직서 잘못 쓴 내용 등)</span></th></tr></thead><tbody>';
+    list.forEach(function (x, n) {
+      var r = x.r, gc = GRADE_C[r.grade] || { tx: "#666" }, memo = memoOf(x);
+      b += '<tr style="border-bottom:1px solid #f0f0f0;background:' + (n % 2 ? "#fafafa" : "#fff") + '">';
+      b += '<td style="' + td + ';text-align:center;color:#ccc;font-size:10px">' + (n + 1) + '</td>';
+      b += '<td style="' + td + ';font-size:10.5px;font-weight:700;color:' + ((CAMPUS_C[r.campus] || { hd: "#555" }).hd) + '">' + esc(r.campus || "") + '</td>';
+      b += '<td style="' + td + ';font-weight:700;word-break:keep-all;overflow-wrap:anywhere">' + esc(r.name || "") + '</td>';
+      b += '<td style="' + td + ';font-size:10px;font-weight:700;color:' + gc.tx + '">' + esc(r.grade || "") + '</td>';
+      b += '<td style="' + td + ';font-size:10px;color:#666">' + esc(r.gubn || "") + '</td>';
+      b += '<td style="' + td + ';text-align:center;font-size:10px;color:#666;white-space:nowrap">' + esc(r.date || "") + '</td>';
+      b += docCells(x, docsOf(type));
+      b += '<td style="' + td + ';padding:4px 6px"><textarea rows="2" placeholder="비고" onchange="laborSetCheck(' + x.i + ',\'memo\',this.value);this.style.borderColor=this.value.trim()?\'#FFB74D\':\'#ddd\';this.style.background=this.value.trim()?\'#FFF8E1\':\'#fff\'" style="display:block;width:100%;box-sizing:border-box;border:1px solid ' + (memo ? "#FFB74D" : "#ddd") + ';background:' + (memo ? "#FFF8E1" : "#fff") + ';border-radius:4px;padding:4px 7px;font-size:10.5px;line-height:1.4;font-family:inherit;resize:vertical">' + esc(x.chk.memo || "") + '</textarea></td>';
+      b += '</tr>';
+    });
+    return b + '</tbody></table></div></div>';
+  }
+  // 보고용 보기 — 한 칸(전체 폭의 1/3)에 들어가는 요약 표. 비고가 있는 사람은 ⚠ 표시, 줄을 누르면 비고가 펼쳐짐
+  function reportBlock(type, title, color, dateLabel) {
+    var isOut = type === "퇴사", docs = docsOf(type), opened = state.laborOpen || {};
+    var list = scope.filter(function (x) { return x.type === type; });
+    var b = '<div style="' + card + ';overflow:hidden;border-top:4px solid ' + color + ';min-width:0">' + blockHead(title, color, list);
+    if (!list.length) return b + '<div style="padding:22px;text-align:center;color:#aaa;font-size:11.5px">이번 달 ' + title + ' 없음</div></div>';
+    var p = "padding:5px 6px;font-size:10.5px";
+    b += '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>';
+    [["캠퍼스", 1], ["이름", 1], ["직책", 1], [dateLabel], [isOut ? "계약서·사직서" : "근로계약서"], ["요청일"]].forEach(function (c) { b += '<th style="' + th + ';padding:5px 6px' + (c[1] ? ";text-align:left" : "") + '">' + c[0] + '</th>'; });
+    b += '</tr></thead><tbody>';
+    list.forEach(function (x, n) {
+      var r = x.r, gc = GRADE_C[r.grade] || { tx: "#666" }, memo = memoOf(x);
+      var sts = docs.map(function (d) { return laborDocState(x.chk, d[0]); });
+      var allOk = sts.every(function (s) { return s === "ok"; });
+      var r1 = x.chk.ctReq || x.chk.rsReq || "", r2 = x.chk.ctReq2 || x.chk.rsReq2 || "";
+      var isOpen = memo && opened[curMonth + "|" + x.key.full];
+      var g = String(r.gubn || "").trim();
+      b += '<tr' + (memo ? ' onclick="laborToggleMemo(' + x.i + ')" title="누르면 비고가 보입니다"' : '') + ' style="border-bottom:1px solid #f0f0f0;background:' + (memo ? "#FFFBF2" : (n % 2 ? "#fafafa" : "#fff")) + (memo ? ";cursor:pointer" : "") + '">';
+      b += '<td style="' + p + ';font-weight:700;white-space:nowrap;color:' + ((CAMPUS_C[r.campus] || { hd: "#555" }).hd) + '">' + esc(r.campus || "") + '</td>';
+      b += '<td style="' + p + ';font-weight:700;word-break:keep-all;overflow-wrap:anywhere">' + esc(r.name || "")
+        + (g && g !== "정규직" ? ' <span style="font-size:9px;font-weight:600;color:#888">' + esc(g) + '</span>' : '')
+        + (memo ? ' <span style="font-size:9px;font-weight:800;color:#E65100;background:#FFE0B2;padding:1px 5px;border-radius:8px;white-space:nowrap">⚠ 비고 ' + (isOpen ? "▲" : "▼") + '</span>' : '') + '</td>';
+      b += '<td style="' + p + ';font-size:10px;font-weight:700;color:' + gc.tx + '">' + esc(r.grade || "") + '</td>';
+      b += '<td style="' + p + ';text-align:center;font-size:10px;color:#666;white-space:nowrap">' + esc(laborMD(r.date)) + '</td>';
+      b += '<td style="' + p + ';padding:4px 5px">';
+      docs.forEach(function (d, k) {
+        var ok_ = sts[k] === "ok", warn = ok_ && memo;
+        b += '<div style="margin:' + (k ? "3px" : "0") + ' 0 0;padding:2px 5px;border-radius:4px;text-align:center;white-space:nowrap;font-weight:800;background:' + (warn ? "#FFE0B2" : (ok_ ? "#F1F8E9" : "#FFEBEE")) + ';color:' + (warn ? "#E65100" : (ok_ ? "#2E7D32" : "#C62828")) + '">' + (d[1] ? '<span style="font-weight:600;color:#666">' + d[1] + '</span> ' : '') + (ok_ ? "V 있음" : "X 없음") + (warn ? " ⚠" : "") + '</div>';
+      });
+      b += '</td>';
+      b += '<td style="' + p + ';text-align:center;white-space:nowrap;font-weight:700;color:' + (allOk ? "#c0c2c7" : (r1 || r2 ? "#E65100" : "#C62828")) + '">' + (allOk ? "-" : ((r1 ? "1차 " + esc(laborMD(r1)) : (r2 ? "" : "미요청")) + (r2 ? (r1 ? "<br>" : "") + "2차 " + esc(laborMD(r2)) : ""))) + '</td>';
+      b += '</tr>';
+      if (isOpen) b += '<tr><td colspan="6" style="padding:7px 10px 8px 14px;background:#FFF8E1;border-bottom:1px solid #FFE0B2;border-left:3px solid #FB8C00;font-size:10.5px;line-height:1.5;color:#4E342E;white-space:pre-wrap;word-break:break-word">📝 ' + esc(memo) + '</td></tr>';
+    });
+    return b + '</tbody></table></div></div>';
+  }
+  if (report) {
+    h += '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;align-items:start;margin-bottom:12px">';
+    h += reportBlock("입사", "📥 입사자", "#2E7D32", "입사일") + reportBlock("인상", "📈 급여인상자", "#1565C0", "적용일") + reportBlock("퇴사", "📤 퇴사자", "#C62828", "퇴사일");
+    h += '</div>';
+    h += '<div style="font-size:10px;color:#9da3ab;padding:0 4px;margin-bottom:4px"><b style="color:#E65100">⚠ 비고</b> 표시가 있는 사람은 줄을 누르면 내용이 펼쳐집니다 · 주황색 <b style="color:#E65100">V 있음 ⚠</b> = 서류는 있으나 잘못 쓴 내용이 있음</div>';
+  } else {
+    h += block("입사", "📥 입사자", "#2E7D32", "입사일");
+    h += block("인상", "📈 급여인상자", "#1565C0", "적용일");
+    h += block("퇴사", "📤 퇴사자", "#C62828", "퇴사일");
+  }
+
+  h += '<div style="font-size:10px;color:#9da3ab;line-height:1.7;padding:0 4px">대상: ' + esc(curMonth) + ' 시트의 입사·인상·퇴사 기록 중 정규직·단기근로' + (all.etc ? ' (그 외 고용형태 ' + all.etc + '명 제외)' : '') + ' · 체크·요청일·비고는 입력 즉시 저장되어 다른 PC에서도 보입니다</div>';
+  return h;
 }
 
 </script>
