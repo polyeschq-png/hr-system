@@ -4867,14 +4867,32 @@ function initGpTopScroll(){
 }
 
 // 급여(직책별) 공통 인원 필터 — 화면과 CSV가 동일 기준을 쓰도록 분리
-//   정규직 + 퇴사 미포함 + 제외직책/육아기단축 제외 + 전배 중복 제거(출발행 제거, 최신 캠퍼스만)
+//   정규직 + 퇴사 미포함 + 제외직책/육아기단축(관리자 직책은 포함) 제외 + 전배 중복 제거(출발행 제거, 최신 캠퍼스만)
 var GP_EXCLUDE_GRADES=["POLY안전선생님","미화","조교","셔틀기사","기사"];// 직책 드롭박스에서도 사용
+// 관리자 직책(MANAGER_GRADES 9개)이면서 육아기 근로시간 단축 중인 사람 — 급여(직책별) 명단에 포함하고 일반 명단 안에 [육단] 배지로 표시
+function gpIsMgrReduced(e){return isManagerGrade(e.grade)&&getLeaveTypeLabel(e)==="육아기 근로시간 단축";}
+// 일반 명단 정렬: (직책 "전체"일 때 직책순 →) 급여합계 큰 순 → 최초입사일 빠른 순(화면의 최초입사일 칸과 같은 값) → 캠퍼스 입사일 빠른 순
+function gpSortActive(list,selGrade){
+  function ts(d){var t=new Date(String(d||"").replace(/\./g,"-")).getTime();return isNaN(t)?Infinity:t;}
+  var keyed=list.map(function(e){
+    var rr=findRawForEmp(e,D().rawRecords);
+    return {e:e,gi:gradeOrderIdx(e.grade),tot:(e._mergedCache&&e._mergedCache.totalPay)||0,fj:ts(getEmpFirstJoinDate(e.name,(rr&&rr.firstJoin)||e.joinDate,e._uid||generateUid(e))),cj:ts(e.joinDate)};
+  });
+  keyed.sort(function(a,b){
+    if(selGrade==="전체"&&a.gi!==b.gi)return a.gi-b.gi;
+    if(a.tot!==b.tot)return b.tot-a.tot;
+    if(a.fj!==b.fj)return a.fj<b.fj?-1:1;
+    if(a.cj!==b.cj)return a.cj<b.cj?-1:1;
+    return 0;
+  });
+  return keyed.map(function(k){return k.e;});
+}
 function gpFilterEmps(emps){
   emps=emps.filter(function(e){
     if(String(e.gubn||"").trim()!=="정규직")return false;
     if(String(e.empId||"").indexOf("퇴사")>=0)return false;
     if(GP_EXCLUDE_GRADES.indexOf(e.grade)>=0)return false;// 제외 직책(인원 없는 직책)
-    if(getLeaveTypeLabel(e)==="육아기 근로시간 단축")return false;// 육아기근로시간단축 인원 제외
+    if(getLeaveTypeLabel(e)==="육아기 근로시간 단축"&&!isManagerGrade(e.grade))return false;// 육아기근로시간단축 인원 제외 — 단, 관리자 직책은 포함
     return true;
   });
   // 전배 중복 제거 — 같은 사람이 이번 달 2개 캠퍼스에 잡힌 경우, 인사발령(출발→도착) 기록이 있으면 '출발 캠퍼스' 행만 제거.
@@ -4982,22 +5000,10 @@ function renderGradePayTab(emps,selCp,cc){
   // 휴직/단축 분리
   var activeEmps=[],leaveEmps=[];
   filteredEmps.forEach(function(e){
-    if(isOnLeaveNow(e)||isReducedWork(e))leaveEmps.push(e);
+    if(!gpIsMgrReduced(e)&&(isOnLeaveNow(e)||isReducedWork(e)))leaveEmps.push(e);// 관리자 육단은 근무 중이므로 일반 명단에
     else activeEmps.push(e);
   });
-  // 활성 정렬:
-  //  - 직책 필터 "전체": 직책(GRADE_ORDER) → 같은 직책 안에서 지급합계 내림차순 → 입사일
-  //  - 특정 직책: 지급합계 내림차순 → 입사일
-  activeEmps.sort(function(a,b){
-    if(selGrade==="전체"){
-      var ga=gradeOrderIdx(a.grade),gb=gradeOrderIdx(b.grade);
-      if(ga!==gb)return ga-gb;
-    }
-    if(a._mergedCache.totalPay!==b._mergedCache.totalPay)return b._mergedCache.totalPay-a._mergedCache.totalPay;
-    var da=new Date(String(a.joinDate||"9999").replace(/\./g,"-"));
-    var db=new Date(String(b.joinDate||"9999").replace(/\./g,"-"));
-    return da-db;
-  });
+  activeEmps=gpSortActive(activeEmps,selGrade);
   // 휴직/단축: 캠퍼스 → 이름
   leaveEmps.sort(function(a,b){
     if((a.campus||"")!==(b.campus||""))return (a.campus||"").localeCompare(b.campus||"");
@@ -5005,7 +5011,7 @@ function renderGradePayTab(emps,selCp,cc){
   });
 
   h+='<div style="background:#fff;border-radius:12px;border:1px solid #ECECEE;box-shadow:0 1px 2px rgba(20,20,40,.025),0 4px 14px rgba(20,20,40,.04);overflow:hidden">';
-  h+='<div style="padding:8px 14px;background:#455A64;color:#fff;font-size:11px;font-weight:700">직원별 급여 상세 <span style="font-size:9px;opacity:.85;font-weight:400;margin-left:6px">(급여합계 내림차순 / 동률시 입사일 빠른 순 · 우측 [✎ 편집] 버튼 클릭)</span></div>';
+  h+='<div style="padding:8px 14px;background:#455A64;color:#fff;font-size:11px;font-weight:700">직원별 급여 상세 <span style="font-size:9px;opacity:.85;font-weight:400;margin-left:6px">(급여합계 내림차순 / 동률시 최초입사일 빠른 순 · 우측 [✎ 편집] 버튼 클릭)</span></div>';
   // [index2 전용] 표 위쪽 좌우 스크롤바 — 아래 본 스크롤과 양방향 동기화
   h+='<div id="gpTopScroll" style="overflow-x:auto;overflow-y:hidden;height:16px;background:#fafafa;border-bottom:1px solid #eee"><div id="gpTopScrollInner" style="height:1px"></div></div>';
   h+='<div id="gpScrollMain" style="overflow-x:auto;max-height:600px;overflow-y:auto"><table style="width:100%;border-collapse:collapse;font-size:10px;white-space:nowrap">';
@@ -5271,7 +5277,7 @@ function gpRowHTML(e,isLeave,idx,editingUid,cols){
   h+='<td style="padding:4px 6px;font-size:9px;position:sticky;left:0;background:'+stickyBg+';z-index:2">'+esc(e.campus||"")+'</td>';
   var _nameDisp=esc(String(e.name).split("(")[0].trim());
   if(isLeave)_nameDisp='<span title="'+esc(getLeaveTypeLabel(e))+'" style="border-bottom:1px dotted #E65100;cursor:help">'+_nameDisp+'</span>';
-  h+='<td style="padding:4px 6px;font-weight:700;position:sticky;left:'+cols[0][2]+'px;background:'+stickyBg+';z-index:2;box-shadow:2px 0 4px -2px rgba(0,0,0,0.08)">'+_nameDisp+(isLeave?' <span style="font-size:8px;color:#E65100">🌙</span>':"")+'</td>';
+  h+='<td style="padding:4px 6px;font-weight:700;position:sticky;left:'+cols[0][2]+'px;background:'+stickyBg+';z-index:2;box-shadow:2px 0 4px -2px rgba(0,0,0,0.08)">'+_nameDisp+(isLeave?' <span style="font-size:8px;color:#E65100">🌙</span>':(gpIsMgrReduced(e)?' <span title="육아기 근로시간 단축" style="font-size:8px;font-weight:700;color:#00695C;background:#E0F2F1;padding:1px 4px;border-radius:6px;cursor:help">육단</span>':""))+'</td>';
   // 직책 칸: 전체/다른 직책 보기에서는 원장 행에 보직 시작일·기간 배지 (열 추가 없이)
   var dirBadge="";
   if(isDirector&&!showDir)dirBadge=dirDate?' <span title="원장 보직일 '+esc(gpDirDisp(dirDate))+' (직책 필터 원장에서 편집)" style="font-size:8.5px;font-weight:600;color:#5D4037;background:#FFF3E0;padding:1px 5px;border-radius:6px;margin-left:3px;white-space:nowrap">'+esc(gpDirDisp(dirDate))+'~ · '+esc(dirTen||"")+'</span>':' <span title="원장 보직일 미입력 — 직책 필터 원장에서 입력" style="font-size:8.5px;color:#C62828;background:#FFEBEE;padding:1px 5px;border-radius:6px;margin-left:3px;white-space:nowrap">보직일 ?</span>';
