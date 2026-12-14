@@ -12926,7 +12926,8 @@ function laborMD(d) { var m = String(d || "").match(/\d{4}-(\d{1,2})-(\d{1,2})/)
 
 function renderLabor() {
   var selCp = state.laborCampus || "전체";
-  var report = !!state.laborReport, onlyMiss = report && !!state.laborOnlyMiss;// 미비만 보기는 보고용 보기 안에서만
+  // 보고용 보기 안의 하위 필터 — 미비: 비고(잘못 쓴 내용)가 적힌 사람 / 미작성: 서류가 하나라도 없는 사람. 둘 다 켜면 둘 다 보임
+  var report = !!state.laborReport, fMemo = report && !!state.laborOnlyMemo, fMiss = report && !!state.laborOnlyMiss;
   var all = laborRowsOfMonth();
   window._laborRows = all;
   var campuses = DD().campuses.map(function (c) { return c.name; }).filter(function (n) { try { return !isCampusClosed(n); } catch (e) { return true; } });
@@ -12938,6 +12939,9 @@ function renderLabor() {
   var card = "background:#fff;border-radius:12px;border:1px solid #ECECEE;box-shadow:0 1px 2px rgba(20,20,40,.025),0 4px 14px rgba(20,20,40,.04)";
   var th = "padding:6px 8px;text-align:center;font-weight:700;color:#666;border-bottom:1.5px solid #e0e0e0;font-size:10px;white-space:nowrap;background:#f5f5f5";
   var td = "padding:6px 8px;font-size:11px";
+  function sub(on, label, key, tip) {// 하위 필터용 작은 버튼
+    return '<button onclick="state.' + key + '=!state.' + key + ';render()" title="' + tip + '" style="padding:3px 9px;border-radius:11px;font-size:10px;font-weight:700;font-family:inherit;cursor:pointer;border:1px solid ' + (on ? "#7E57C2" : "#D1C4E9") + ';background:' + (on ? "#7E57C2" : "#F6F2FC") + ';color:' + (on ? "#fff" : "#7E57C2") + '">' + label + '</button>';
+  }
   function tgl(on, label, js) {
     return '<button onclick="' + js + '" style="padding:6px 13px;border-radius:7px;font-size:11px;font-weight:700;font-family:inherit;cursor:pointer;border:1.5px solid ' + (on ? "#4527A0" : "#ddd") + ';background:' + (on ? "#4527A0" : "#fff") + ';color:' + (on ? "#fff" : "#666") + '">' + label + '</button>';
   }
@@ -12951,7 +12955,9 @@ function renderLabor() {
   h += '</select>';
   h += '<div style="margin-left:auto;display:flex;flex-direction:column;gap:5px;align-items:stretch">';
   h += tgl(report, "보고용 보기", "state.laborReport=!state.laborReport;render()");
-  if (report) h += tgl(onlyMiss, "미비만 보기", "state.laborOnlyMiss=!state.laborOnlyMiss;render()");// 보고용 보기를 켜면 그 밑에 나타남
+  if (report) {// 보고용 보기를 켜면 그 밑에 작은 하위 버튼 2개가 나타남
+    h += '<div style="display:flex;gap:4px;align-items:center;justify-content:flex-end;padding-left:10px;margin-left:8px;border-left:2px solid #B39DDB"><span style="font-size:10px;color:#9575CD;font-weight:700">└</span>' + sub(fMemo, "미비만", "laborOnlyMemo", "비고가 적힌 사람만(서류를 잘못 쓴 경우)") + sub(fMiss, "미작성만", "laborOnlyMiss", "서류가 없는 사람만") + '</div>';
+  }
   h += '</div></div>';
 
   // ── 요약 카드 ──
@@ -12960,10 +12966,10 @@ function renderLabor() {
   }
   h += '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:12px">';
   h += kpi("기안서 점검", ds.need ? ds.rate + "%" : "-", ds.need ? ("완료 " + ds.done + " / 대상 " + ds.need + (ds.need > ds.done ? " · 미작성 " + (ds.need - ds.done) : "")) : "대상 없음", ds.need > ds.done);
-  h += kpi("입사자", st.join + "명", st.join ? (st.join === st.joinOk ? "근로계약서 전원 확인" : "근로계약서 미비 " + (st.join - st.joinOk) + "명") : "해당 없음", st.join > st.joinOk);
-  h += kpi("급여인상자", st.raise + "명", st.raise ? (st.raise === st.raiseOk ? "근로계약서 전원 확인" : "근로계약서 미비 " + (st.raise - st.raiseOk) + "명") : "해당 없음", st.raise > st.raiseOk);
+  h += kpi("입사자", st.join + "명", st.join ? (st.join === st.joinOk ? "근로계약서 전원 확인" : "근로계약서 미작성 " + (st.join - st.joinOk) + "명") : "해당 없음", st.join > st.joinOk);
+  h += kpi("급여인상자", st.raise + "명", st.raise ? (st.raise === st.raiseOk ? "근로계약서 전원 확인" : "근로계약서 미작성 " + (st.raise - st.raiseOk) + "명") : "해당 없음", st.raise > st.raiseOk);
   var outBad = (st.out - st.outRs) + (st.out - st.outCt);
-  h += kpi("퇴사자", st.out + "명", st.out ? (outBad ? "사직서 미비 " + (st.out - st.outRs) + " · 계약서 미비 " + (st.out - st.outCt) : "사직서·계약서 전원 확인") : "해당 없음", outBad > 0);
+  h += kpi("퇴사자", st.out + "명", st.out ? (outBad ? "사직서 미작성 " + (st.out - st.outRs) + " · 계약서 미작성 " + (st.out - st.outCt) : "사직서·계약서 전원 확인") : "해당 없음", outBad > 0);
   h += '</div>';
 
   // ── 대상자 (입력 화면: 세 표 같은 칸 구성 / 보고용 보기: 세로 3분할 요약) ──
@@ -12994,8 +13000,8 @@ function renderLabor() {
     var missN = mine.filter(laborRowMiss).length, memoN = mine.filter(memoOf).length;
     var b = '<div style="padding:9px 12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;border-bottom:1px solid #ECECEE">';
     b += '<span style="font-size:12.5px;font-weight:800;color:' + color + '">' + title + '</span><span style="font-size:11px;color:#aaa">' + mine.length + '명</span>';
-    if (mine.length) b += '<span style="font-size:10px;padding:2px 8px;border-radius:10px;font-weight:700;background:' + (missN ? "#FFEBEE" : "#E8F5E9") + ';color:' + (missN ? "#C62828" : "#2E7D32") + '">' + (missN ? "서류 미비 " + missN + "명" : "서류 전원 확인") + '</span>';
-    if (memoN) b += '<span style="font-size:10px;padding:2px 8px;border-radius:10px;font-weight:700;background:#FFE0B2;color:#E65100">⚠ 비고 ' + memoN + '명</span>';
+    if (mine.length) b += '<span style="font-size:10px;padding:2px 8px;border-radius:10px;font-weight:700;background:' + (missN ? "#FFEBEE" : "#E8F5E9") + ';color:' + (missN ? "#C62828" : "#2E7D32") + '">' + (missN ? "미작성 " + missN + "명" : "서류 전원 확인") + '</span>';
+    if (memoN) b += '<span style="font-size:10px;padding:2px 8px;border-radius:10px;font-weight:700;background:#FFE0B2;color:#E65100">⚠ 미비 ' + memoN + '명</span>';
     return b + '</div>';
   }
   // 입력 화면 표
@@ -13032,10 +13038,9 @@ function renderLabor() {
   function reportBlock(type, title, color, dateLabel) {
     var isOut = type === "퇴사", docs = docsOf(type), opened = state.laborOpen || {};
     var mine = scope.filter(function (x) { return x.type === type; });
-    // 미비만 보기: 서류가 하나라도 없는 사람 + 서류는 있지만 비고(잘못 쓴 내용)가 적힌 사람
-    var list = onlyMiss ? mine.filter(function (x) { return laborRowMiss(x) || memoOf(x); }) : mine;
+    var list = (fMemo || fMiss) ? mine.filter(function (x) { return (fMemo && memoOf(x)) || (fMiss && laborRowMiss(x)); }) : mine;
     var b = '<div style="' + card + ';overflow:hidden;border-top:4px solid ' + color + ';min-width:0">' + blockHead(title, color, mine);
-    if (!list.length) return b + '<div style="padding:22px;text-align:center;color:#aaa;font-size:11.5px">' + (mine.length ? "미비한 사람이 없습니다 👍" : "이번 달 " + title + " 없음") + '</div></div>';
+    if (!list.length) return b + '<div style="padding:22px;text-align:center;color:#aaa;font-size:11.5px">' + (mine.length ? "해당하는 사람이 없습니다 👍" : "이번 달 " + title + " 없음") + '</div></div>';
     var p = "padding:5px 6px;font-size:10.5px";
     b += '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>';
     [["캠퍼스", 1], ["이름", 1], ["직책", 1], [dateLabel], [isOut ? "계약서·사직서" : "근로계약서"], ["요청일"]].forEach(function (c) { b += '<th style="' + th + ';padding:5px 6px' + (c[1] ? ";text-align:left" : "") + '">' + c[0] + '</th>'; });
