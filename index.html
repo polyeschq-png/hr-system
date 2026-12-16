@@ -12851,8 +12851,18 @@ function laborGetCheck(r, md) {
   var lc = (md || D()).laborCheck || {}, k = laborKeyOf(r);
   return lc[k.full] || lc[k.base] || {};
 }
-// 서류 한 종류의 상태: ok(있음) / req(없음·요청함) / miss(없음·미요청). 요청일은 사람 한 줄에 1차·2차 하나씩(서류 공통, ctReq·ctReq2에 저장)
-function laborDocState(chk, f) { if (chk && chk[f]) return "ok"; return (chk && (chk.ctReq || chk.ctReq2 || chk.rsReq || chk.rsReq2)) ? "req" : "miss"; }
+// 저장 필드: ct/rs=서류 있음, ctAt/rsAt=있음을 체크한 날, ctReq·ctReq2·ctReq3=요청 1·2·3차 V를 누른 날(사람 한 줄 공통), memo=잘못 쓴 내용, memoOk=보완 완료를 누른 날
+// 미작성: 서류가 없음. 3차 V까지 눌렀는데 없으면 "최종 미작성" / 미비: 비고가 적혀 있고 보완 완료가 아님. 끝난 뒤에도 V·비고·날짜는 지우지 않음(이력)
+var LABOR_REQ = ["ctReq", "ctReq2", "ctReq3"];
+function laborReqs(chk) { chk = chk || {}; return [chk.ctReq || chk.rsReq || "", chk.ctReq2 || chk.rsReq2 || "", chk.ctReq3 || ""]; }// rsReq·rsReq2는 예전 버전에서 사직서 쪽에 따로 저장하던 요청일
+// 서류 한 종류의 상태: ok(있음) / req(없음·요청함) / miss(없음·미요청)
+function laborDocState(chk, f) { if (chk && chk[f]) return "ok"; return laborReqs(chk).some(Boolean) ? "req" : "miss"; }
+function laborMemo(chk) { return String((chk && chk.memo) || "").trim(); }
+function laborFlaw(x) { return !!laborMemo(x.chk) && !x.chk.memoOk; }// 아직 안 고쳐진 미비
+function laborFinal(x) { return laborRowMiss(x) && !!laborReqs(x.chk)[2]; }// 3차까지 요청했는데 없음
+// 화면에 보여줄 요청 이력: 서류가 다 있는데 1차 없이 2차·3차만 있으면 실제 요청이 아니므로(원래 있던 서류) 보여주지 않음
+function laborShownReqs(x) { var q = laborReqs(x.chk); return (!laborRowMiss(x) && !q[0]) ? ["", "", ""] : q; }
+function laborToday() { var d = new Date(); return d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2); }
 function laborRowMiss(x) {
   if (laborDocState(x.chk, "ct") !== "ok") return true;
   return x.type === "퇴사" && laborDocState(x.chk, "rs") !== "ok";
@@ -12902,7 +12912,7 @@ function laborStat(rows) {
   });
   return s;
 }
-// 체크·요청일·비고 저장 (i = 화면에 그릴 때의 행 번호)
+// 체크·요청 V·비고·보완 완료 저장 (i = 화면에 그릴 때의 행 번호)
 function laborSetCheck(i, field, val) {
   var row = (window._laborRows || [])[i];
   if (!row) return;
@@ -12911,9 +12921,17 @@ function laborSetCheck(i, field, val) {
   var k = row.key, cur = md.laborCheck[k.full] || md.laborCheck[k.base] || {}, o = {};
   Object.keys(cur).forEach(function (x) { o[x] = cur[x]; });
   if (typeof val === "string") val = val.trim();
+  var rq = LABOR_REQ.indexOf(field);
+  if (rq >= 0 && !val) {// 지난 날 누른 V를 끄면 이력이 사라지므로 한 번 물어봄
+    var was = laborReqs(cur)[rq];
+    if (was && was !== laborToday() && !confirm((rq + 1) + "차 요청 기록(" + laborMD(was) + ")을 지울까요?")) { render(); return; }
+  }
+  if (val === true && (rq >= 0 || field === "memoOk")) val = laborToday();// V를 누른 날이 이력으로 남음
   if (val === "" || val === false || val == null) delete o[field]; else o[field] = val;
+  if (field === "ct" || field === "rs") { if (val) o[field + "At"] = laborToday(); else delete o[field + "At"]; }
   if (field === "ctReq") delete o.rsReq;
   if (field === "ctReq2") delete o.rsReq2;
+  if (field === "memo" && !o.memo) delete o.memoOk;
   if (k.base !== k.full && md.laborCheck[k.base]) delete md.laborCheck[k.base];// 주민번호 없던 시절 키 → 정식 키로 옮김
   if (Object.keys(o).length) md.laborCheck[k.full] = o; else delete md.laborCheck[k.full];
   scheduleSave();
@@ -12932,7 +12950,7 @@ function laborMD(d) { var m = String(d || "").match(/\d{4}-(\d{1,2})-(\d{1,2})/)
 
 function renderLabor() {
   var selCp = state.laborCampus || "전체";
-  // 보고용 보기 안의 하위 필터 — 미비: 비고(잘못 쓴 내용)가 적힌 사람 / 미작성: 서류가 하나라도 없는 사람. 둘 다 켜면 둘 다 보임
+  // 보고용 보기 안의 하위 필터 — 미비: 비고(잘못 쓴 내용)가 적혀 있고 아직 보완 안 된 사람 / 미작성: 서류가 하나라도 없는 사람. 둘 다 켜면 둘 다 보임
   var report = !!state.laborReport, fMemo = report && !!state.laborOnlyMemo, fMiss = report && !!state.laborOnlyMiss;
   var all = laborRowsOfMonth();
   window._laborRows = all;
@@ -12962,7 +12980,7 @@ function renderLabor() {
   h += '<div style="margin-left:auto;display:flex;flex-direction:column;gap:5px;align-items:stretch">';
   h += tgl(report, "보고용 보기", "state.laborReport=!state.laborReport;render()");
   if (report) {// 보고용 보기를 켜면 그 밑에 작은 하위 버튼 2개가 나타남
-    h += '<div style="display:flex;gap:4px;align-items:center;justify-content:flex-end;padding-left:10px;margin-left:8px;border-left:2px solid #B39DDB"><span style="font-size:10px;color:#9575CD;font-weight:700">└</span>' + sub(fMemo, "미비만", "laborOnlyMemo", "비고가 적힌 사람만(서류를 잘못 쓴 경우)") + sub(fMiss, "미작성만", "laborOnlyMiss", "서류가 없는 사람만") + '</div>';
+    h += '<div style="display:flex;gap:4px;align-items:center;justify-content:flex-end;padding-left:10px;margin-left:8px;border-left:2px solid #B39DDB"><span style="font-size:10px;color:#9575CD;font-weight:700">└</span>' + sub(fMemo, "미비만", "laborOnlyMemo", "서류를 잘못 썼고 아직 보완 안 된 사람만") + sub(fMiss, "미작성만", "laborOnlyMiss", "서류가 없는 사람만") + '</div>';
   }
   h += '</div></div>';
 
@@ -12979,34 +12997,41 @@ function renderLabor() {
   h += '</div>';
 
   // ── 대상자 (입력 화면: 세 표 같은 칸 구성 / 보고용 보기: 세로 3분할 요약) ──
-  var W = { no: 32, cp: 80, nm: 170, gr: 100, gb: 72, dt: 90, doc: 96, rq: 122, memoMin: 260 };
-  function memoOf(x) { return String(x.chk.memo || "").trim(); }
+  var W = { no: 32, cp: 80, nm: 170, gr: 100, gb: 72, dt: 90, doc: 96, rq: 66, memoMin: 320 };
+  function memoOf(x) { return laborMemo(x.chk); }
   function docsOf(type) { return type === "퇴사" ? [["ct", "계약서"], ["rs", "사직서"]] : [["ct", ""]]; }
-  function dateInput(x, field, val, warn) {
-    return '<input type="date" value="' + esc(val) + '" onchange="laborSetCheck(' + x.i + ',\'' + field + '\',this.value)" style="width:100%;box-sizing:border-box;padding:3px 4px;border:1px solid ' + (val ? "#FFB74D" : (warn ? "#EF9A9A" : "#ddd")) + ';border-radius:4px;font-size:10.5px;font-family:inherit;background:' + (val ? "#FFF8E1" : "#fff") + '">';
-  }
-  // 입력 화면의 서류 칸 = [있음 체크(퇴사자는 계약서·사직서 두 줄) | 요청일 1차 | 요청일 2차]. 요청일은 그 사람 한 줄에 하나씩(서류 공통)
-  //   서류는 있는데 비고가 적혀 있으면(=잘못 쓴 내용 있음) 주황색 + ⚠ 로 표시
+  // 입력 화면의 서류 칸 = [있음 체크(퇴사자는 계약서·사직서 두 줄) | 요청 1차 | 2차 | 3차]. 요청 V는 그 사람 한 줄에 한 벌(서류 공통)
+  //   서류는 있는데 미비(비고 있음·보완 전)면 주황색 + ⚠. 서류가 다 들어오면 V는 회색 이력으로만 남음
   function docCells(x, docs) {
     var sts = docs.map(function (d) { return laborDocState(x.chk, d[0]); });
     var allOk = sts.every(function (s) { return s === "ok"; });
-    var r1 = x.chk.ctReq || x.chk.rsReq || "", r2 = x.chk.ctReq2 || x.chk.rsReq2 || "", memo = memoOf(x);
-    var dash = '<td style="' + td + ';text-align:center;color:#c0c2c7">-</td>';
+    var reqs = laborShownReqs(x), flaw = laborFlaw(x), fin = laborFinal(x);
     var c1 = '<td style="' + td + ';padding:4px 5px">';
     docs.forEach(function (d, k) {
-      var stt = sts[k], warn = stt === "ok" && memo;
+      var stt = sts[k], warn = stt === "ok" && flaw;
       var bg = warn ? "#FFE0B2" : (stt === "ok" ? "#F1F8E9" : (stt === "req" ? "#FFF3E0" : "#FFEBEE"));
       c1 += '<label style="display:block;cursor:pointer;font-weight:700;color:' + (warn ? "#E65100" : (stt === "ok" ? "#2E7D32" : "#888")) + ';margin:' + (k ? "3px" : "0") + ' 0 0;padding:3px 4px;border-radius:4px;text-align:center;white-space:nowrap;background:' + bg + '"' + (warn ? ' title="서류는 있으나 비고에 적힌 내용 확인 필요"' : '') + '><input type="checkbox"' + (stt === "ok" ? " checked" : "") + ' onchange="laborSetCheck(' + x.i + ',\'' + d[0] + '\',this.checked)" style="vertical-align:middle;cursor:pointer"> ' + (d[1] || "있음") + (warn ? " ⚠" : "") + '</label>';
     });
+    if (fin) c1 += '<div style="margin-top:3px;text-align:center;font-size:9.5px;font-weight:800;color:#fff;background:#616161;border-radius:4px;padding:2px 0">최종 미작성</div>';
     c1 += '</td>';
-    if (allOk) return c1 + dash + dash;
-    return c1 + '<td style="' + td + ';padding:4px 5px">' + dateInput(x, "ctReq", r1, true) + '</td><td style="' + td + ';padding:4px 5px">' + dateInput(x, "ctReq2", r2, false) + '</td>';
+    reqs.forEach(function (d, k) {
+      if (allOk) { c1 += '<td style="' + td + ';text-align:center;font-size:10px;color:#9da3ab;white-space:nowrap">' + (d ? 'V<br>' + esc(laborMD(d)) : '-') + '</td>'; return; }
+      c1 += '<td style="' + td + ';padding:4px 3px;text-align:center"><label title="' + (k + 1) + '차 요청했으면 V" style="display:block;cursor:pointer;padding:3px 2px;border-radius:4px;background:' + (d ? "#FFF3E0" : "transparent") + '"><input type="checkbox"' + (d ? " checked" : "") + ' onchange="laborSetCheck(' + x.i + ',\'' + LABOR_REQ[k] + '\',this.checked)" style="vertical-align:middle;cursor:pointer">' + (d ? '<div style="font-size:9px;font-weight:700;color:#E65100;margin-top:1px">' + esc(laborMD(d)) + '</div>' : '') + '</label></td>';
+    });
+    return c1;
+  }
+  // 비고 칸: 비고를 적으면 그 아래에 "보완 완료" 체크가 나타남. 체크해도 비고는 그대로 남음
+  function memoCell(x) {
+    var memo = memoOf(x), ok = x.chk.memoOk || "";
+    var bc = !memo ? "#ddd" : (ok ? "#A5D6A7" : "#FFB74D"), bg = !memo ? "#fff" : (ok ? "#F1F8E9" : "#FFF8E1");
+    return '<td style="' + td + ';padding:4px 6px"><textarea rows="2" placeholder="비고" onchange="laborSetCheck(' + x.i + ',\'memo\',this.value);var m=!!this.value.trim();this.style.borderColor=m?\'#FFB74D\':\'#ddd\';this.style.background=m?\'#FFF8E1\':\'#fff\';this.nextElementSibling.style.display=m?\'inline-block\':\'none\'" style="display:block;width:100%;box-sizing:border-box;border:1px solid ' + bc + ';background:' + bg + ';border-radius:4px;padding:4px 7px;font-size:10.5px;line-height:1.4;font-family:inherit;resize:vertical">' + esc(x.chk.memo || "") + '</textarea>'
+      + '<label style="display:' + (memo ? "inline-block" : "none") + ';cursor:pointer;margin-top:3px;font-size:10px;font-weight:700;color:' + (ok ? "#2E7D32" : "#888") + '"><input type="checkbox"' + (ok ? " checked" : "") + ' onchange="laborSetCheck(' + x.i + ',\'memoOk\',this.checked)" style="vertical-align:middle;cursor:pointer"> 보완 완료' + (ok ? " " + esc(laborMD(ok)) : "") + '</label></td>';
   }
   function blockHead(title, color, mine) {
-    var missN = mine.filter(laborRowMiss).length, memoN = mine.filter(memoOf).length;
+    var missN = mine.filter(laborRowMiss).length, memoN = mine.filter(laborFlaw).length, finN = mine.filter(laborFinal).length;
     var b = '<div style="padding:9px 12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;border-bottom:1px solid #ECECEE">';
     b += '<span style="font-size:12.5px;font-weight:800;color:' + color + '">' + title + '</span><span style="font-size:11px;color:#aaa">' + mine.length + '명</span>';
-    if (mine.length) b += '<span style="font-size:10px;padding:2px 8px;border-radius:10px;font-weight:700;background:' + (missN ? "#FFEBEE" : "#E8F5E9") + ';color:' + (missN ? "#C62828" : "#2E7D32") + '">' + (missN ? "미작성 " + missN + "명" : "서류 전원 확인") + '</span>';
+    if (mine.length) b += '<span style="font-size:10px;padding:2px 8px;border-radius:10px;font-weight:700;background:' + (missN ? "#FFEBEE" : "#E8F5E9") + ';color:' + (missN ? "#C62828" : "#2E7D32") + '">' + (missN ? "미작성 " + missN + "명" + (finN ? " (최종 " + finN + "명)" : "") : "서류 전원 확인") + '</span>';
     if (memoN) b += '<span style="font-size:10px;padding:2px 8px;border-radius:10px;font-weight:700;background:#FFE0B2;color:#E65100">⚠ 미비 ' + memoN + '명</span>';
     return b + '</div>';
   }
@@ -13018,7 +13043,7 @@ function renderLabor() {
     if (!list.length) return b + '<div style="padding:22px;text-align:center;color:#aaa;font-size:11.5px">이번 달 ' + title + ' 없음</div></div>';
     // [제목, 너비, 왼쪽정렬] — 세 표의 칸 구성·너비가 완전히 같음. 퇴사자는 서류 칸 하나 안에 계약서·사직서 두 줄
     var cols = [["#", W.no], ["캠퍼스", W.cp, 1], ["이름", W.nm, 1], ["직책", W.gr, 1], ["고용형태", W.gb, 1], [dateLabel, W.dt],
-      [isOut ? "근로계약서<br>사직서" : "근로계약서", W.doc], ["요청일 1차", W.rq], ["요청일 2차", W.rq]];
+      [isOut ? "근로계약서<br>사직서" : "근로계약서", W.doc], ["요청<br>1차", W.rq], ["요청<br>2차", W.rq], ["요청<br>3차", W.rq]];
     var fixedW = 0; cols.forEach(function (c) { fixedW += c[1]; });
     b += '<div style="overflow-x:auto"><table style="width:100%;min-width:' + (fixedW + W.memoMin) + 'px;border-collapse:collapse;table-layout:fixed"><colgroup>';
     cols.forEach(function (c) { b += '<col style="width:' + c[1] + 'px">'; });
@@ -13026,7 +13051,7 @@ function renderLabor() {
     cols.forEach(function (c) { b += '<th style="' + th + ';white-space:normal;line-height:1.3' + (c[2] ? ";text-align:left" : "") + '">' + c[0] + '</th>'; });
     b += '<th style="' + th + ';text-align:left">비고 <span style="font-weight:400;color:#9da3ab">(계약서·사직서 잘못 쓴 내용 등)</span></th></tr></thead><tbody>';
     list.forEach(function (x, n) {
-      var r = x.r, gc = GRADE_C[r.grade] || { tx: "#666" }, memo = memoOf(x);
+      var r = x.r, gc = GRADE_C[r.grade] || { tx: "#666" };
       b += '<tr style="border-bottom:1px solid #f0f0f0;background:' + (n % 2 ? "#fafafa" : "#fff") + '">';
       b += '<td style="' + td + ';text-align:center;color:#ccc;font-size:10px">' + (n + 1) + '</td>';
       b += '<td style="' + td + ';font-size:10.5px;font-weight:700;color:' + ((CAMPUS_C[r.campus] || { hd: "#555" }).hd) + '">' + esc(r.campus || "") + '</td>';
@@ -13035,45 +13060,45 @@ function renderLabor() {
       b += '<td style="' + td + ';font-size:10px;color:#666">' + esc(r.gubn || "") + '</td>';
       b += '<td style="' + td + ';text-align:center;font-size:10px;color:#666;white-space:nowrap">' + esc(r.date || "") + '</td>';
       b += docCells(x, docsOf(type));
-      b += '<td style="' + td + ';padding:4px 6px"><textarea rows="2" placeholder="비고" onchange="laborSetCheck(' + x.i + ',\'memo\',this.value);this.style.borderColor=this.value.trim()?\'#FFB74D\':\'#ddd\';this.style.background=this.value.trim()?\'#FFF8E1\':\'#fff\'" style="display:block;width:100%;box-sizing:border-box;border:1px solid ' + (memo ? "#FFB74D" : "#ddd") + ';background:' + (memo ? "#FFF8E1" : "#fff") + ';border-radius:4px;padding:4px 7px;font-size:10.5px;line-height:1.4;font-family:inherit;resize:vertical">' + esc(x.chk.memo || "") + '</textarea></td>';
+      b += memoCell(x);
       b += '</tr>';
     });
     return b + '</tbody></table></div></div>';
   }
-  // 보고용 보기 — 한 칸(전체 폭의 1/3)에 들어가는 요약 표. 비고가 있는 사람은 ⚠ 표시, 줄을 누르면 비고가 펼쳐짐
+  // 보고용 보기 — 한 칸(전체 폭의 1/3)에 들어가는 요약 표. 요청 칸에는 몇 차 요청 때 받았는지 표시, 비고가 있는 사람은 줄을 누르면 비고가 펼쳐짐
   function reportBlock(type, title, color, dateLabel) {
     var isOut = type === "퇴사", docs = docsOf(type), opened = state.laborOpen || {};
     var mine = scope.filter(function (x) { return x.type === type; });
-    var list = (fMemo || fMiss) ? mine.filter(function (x) { return (fMemo && memoOf(x)) || (fMiss && laborRowMiss(x)); }) : mine;
+    var list = (fMemo || fMiss) ? mine.filter(function (x) { return (fMemo && laborFlaw(x)) || (fMiss && laborRowMiss(x)); }) : mine;
     var b = '<div style="' + card + ';overflow:hidden;border-top:4px solid ' + color + ';min-width:0">' + blockHead(title, color, mine);
     if (!list.length) return b + '<div style="padding:22px;text-align:center;color:#aaa;font-size:11.5px">' + (mine.length ? "해당하는 사람이 없습니다 👍" : "이번 달 " + title + " 없음") + '</div></div>';
     var p = "padding:5px 6px;font-size:10.5px";
     b += '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>';
-    [["캠퍼스", 1], ["이름", 1], ["직책", 1], [dateLabel], [isOut ? "계약서·사직서" : "근로계약서"], ["요청일"]].forEach(function (c) { b += '<th style="' + th + ';padding:5px 6px' + (c[1] ? ";text-align:left" : "") + '">' + c[0] + '</th>'; });
+    [["캠퍼스", 1], ["이름", 1], ["직책", 1], [dateLabel], [isOut ? "계약서·사직서" : "근로계약서"], ["요청"]].forEach(function (c) { b += '<th style="' + th + ';padding:5px 6px' + (c[1] ? ";text-align:left" : "") + '">' + c[0] + '</th>'; });
     b += '</tr></thead><tbody>';
     list.forEach(function (x, n) {
-      var r = x.r, gc = GRADE_C[r.grade] || { tx: "#666" }, memo = memoOf(x);
+      var r = x.r, gc = GRADE_C[r.grade] || { tx: "#666" }, flaw = laborFlaw(x), memo = memoOf(x);
       var sts = docs.map(function (d) { return laborDocState(x.chk, d[0]); });
       var allOk = sts.every(function (s) { return s === "ok"; });
-      var r1 = x.chk.ctReq || x.chk.rsReq || "", r2 = x.chk.ctReq2 || x.chk.rsReq2 || "";
+      var reqN = 0; laborShownReqs(x).forEach(function (d, k) { if (d) reqN = k + 1; });
       var isOpen = memo && opened[curMonth + "|" + x.key.full];
       var g = String(r.gubn || "").trim();
-      b += '<tr' + (memo ? ' onclick="laborToggleMemo(' + x.i + ')" title="누르면 비고가 보입니다"' : '') + ' style="border-bottom:1px solid #f0f0f0;background:' + (memo ? "#FFFBF2" : (n % 2 ? "#fafafa" : "#fff")) + (memo ? ";cursor:pointer" : "") + '">';
+      b += '<tr' + (memo ? ' onclick="laborToggleMemo(' + x.i + ')" title="누르면 비고가 보입니다"' : '') + ' style="border-bottom:1px solid #f0f0f0;background:' + (flaw ? "#FFFBF2" : (n % 2 ? "#fafafa" : "#fff")) + (memo ? ";cursor:pointer" : "") + '">';
       b += '<td style="' + p + ';font-weight:700;white-space:nowrap;color:' + ((CAMPUS_C[r.campus] || { hd: "#555" }).hd) + '">' + esc(r.campus || "") + '</td>';
       b += '<td style="' + p + ';font-weight:700;word-break:keep-all;overflow-wrap:anywhere">' + esc(r.name || "")
         + (g && g !== "정규직" ? ' <span style="font-size:9px;font-weight:600;color:#888">' + esc(g) + '</span>' : '')
-        + (memo ? ' <span style="font-size:9px;font-weight:800;color:#E65100;background:#FFE0B2;padding:1px 5px;border-radius:8px;white-space:nowrap">⚠ 비고 ' + (isOpen ? "▲" : "▼") + '</span>' : '') + '</td>';
+        + (memo ? ' <span style="font-size:9px;font-weight:800;color:' + (flaw ? "#E65100" : "#2E7D32") + ';background:' + (flaw ? "#FFE0B2" : "#E8F5E9") + ';padding:1px 5px;border-radius:8px;white-space:nowrap">' + (flaw ? "⚠ 미비" : "보완 완료") + ' ' + (isOpen ? "▲" : "▼") + '</span>' : '') + '</td>';
       b += '<td style="' + p + ';font-size:10px;font-weight:700;color:' + gc.tx + '">' + esc(r.grade || "") + '</td>';
       b += '<td style="' + p + ';text-align:center;font-size:10px;color:#666;white-space:nowrap">' + esc(laborMD(r.date)) + '</td>';
       b += '<td style="' + p + ';padding:4px 5px">';
       docs.forEach(function (d, k) {
-        var ok_ = sts[k] === "ok", warn = ok_ && memo;
+        var ok_ = sts[k] === "ok", warn = ok_ && flaw;
         b += '<div style="margin:' + (k ? "3px" : "0") + ' 0 0;padding:2px 5px;border-radius:4px;text-align:center;white-space:nowrap;font-weight:800;background:' + (warn ? "#FFE0B2" : (ok_ ? "#F1F8E9" : "#FFEBEE")) + ';color:' + (warn ? "#E65100" : (ok_ ? "#2E7D32" : "#C62828")) + '">' + (d[1] ? '<span style="font-weight:600;color:#666">' + d[1] + '</span> ' : '') + (ok_ ? "V 있음" : "X 없음") + (warn ? " ⚠" : "") + '</div>';
       });
       b += '</td>';
-      b += '<td style="' + p + ';text-align:center;white-space:nowrap;font-weight:700;color:' + (allOk ? "#c0c2c7" : (r1 || r2 ? "#E65100" : "#C62828")) + '">' + (allOk ? "-" : ((r1 ? "1차 " + esc(laborMD(r1)) : (r2 ? "" : "미요청")) + (r2 ? (r1 ? "<br>" : "") + "2차 " + esc(laborMD(r2)) : ""))) + '</td>';
+      b += '<td style="' + p + ';text-align:center;white-space:nowrap;font-weight:700;color:' + (allOk ? (reqN ? "#2E7D32" : "#c0c2c7") : (reqN === 3 ? "#424242" : (reqN ? "#E65100" : "#C62828"))) + '">' + (allOk ? (reqN ? reqN + "차에 완료" : "-") : (reqN === 3 ? "최종 미작성" : (reqN ? reqN + "차 요청" : "미요청"))) + '</td>';
       b += '</tr>';
-      if (isOpen) b += '<tr><td colspan="6" style="padding:7px 10px 8px 14px;background:#FFF8E1;border-bottom:1px solid #FFE0B2;border-left:3px solid #FB8C00;font-size:10.5px;line-height:1.5;color:#4E342E;white-space:pre-wrap;word-break:break-word">📝 ' + esc(memo) + '</td></tr>';
+      if (isOpen) b += '<tr><td colspan="6" style="padding:7px 10px 8px 14px;background:#FFF8E1;border-bottom:1px solid #FFE0B2;border-left:3px solid #FB8C00;font-size:10.5px;line-height:1.5;color:#4E342E;white-space:pre-wrap;word-break:break-word">' + esc(memo) + '</td></tr>';
     });
     return b + '</tbody></table></div></div>';
   }
@@ -13081,14 +13106,14 @@ function renderLabor() {
     h += '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;align-items:start;margin-bottom:12px">';
     h += reportBlock("입사", "📥 입사자", "#2E7D32", "입사일") + reportBlock("인상", "📈 급여인상자", "#1565C0", "적용일") + reportBlock("퇴사", "📤 퇴사자", "#C62828", "퇴사일");
     h += '</div>';
-    h += '<div style="font-size:10px;color:#9da3ab;padding:0 4px;margin-bottom:4px"><b style="color:#E65100">⚠ 비고</b> 표시가 있는 사람은 줄을 누르면 내용이 펼쳐집니다 · 주황색 <b style="color:#E65100">V 있음 ⚠</b> = 서류는 있으나 잘못 쓴 내용이 있음</div>';
+    h += '<div style="font-size:10px;color:#9da3ab;padding:0 4px;margin-bottom:4px">이름 옆에 ▼가 있는 사람은 줄을 누르면 비고가 펼쳐집니다 · <b style="color:#2E7D32">2차에 완료</b> = 2차 요청 때 서류를 받음 · 주황색 <b style="color:#E65100">V 있음 ⚠</b> = 서류는 있으나 잘못 쓴 내용이 있음 · <b style="color:#424242">최종 미작성</b> = 3차까지 요청했으나 서류 없음</div>';
   } else {
     h += block("입사", "📥 입사자", "#2E7D32", "입사일");
     h += block("인상", "📈 급여인상자", "#1565C0", "적용일");
     h += block("퇴사", "📤 퇴사자", "#C62828", "퇴사일");
   }
 
-  h += '<div style="font-size:10px;color:#9da3ab;line-height:1.7;padding:0 4px">대상: ' + esc(curMonth) + ' 시트의 입사·인상·퇴사 기록 중 정규직·단기근로' + (all.etc ? ' (그 외 고용형태 ' + all.etc + '명 제외)' : '') + ' · 체크·요청일·비고는 입력 즉시 저장되어 다른 PC에서도 보입니다</div>';
+  h += '<div style="font-size:10px;color:#9da3ab;line-height:1.7;padding:0 4px">대상: ' + esc(curMonth) + ' 시트의 입사·인상·퇴사 기록 중 정규직·단기근로' + (all.etc ? ' (그 외 고용형태 ' + all.etc + '명 제외)' : '') + ' · 체크·요청 V·비고는 입력 즉시 저장되고 누른 날짜가 이력으로 남으며, 다른 PC에서도 보입니다</div>';
   return h;
 }
 
